@@ -5,7 +5,7 @@ import { getApiUrl } from "../utils/apiUrl";
 import { safeSetItem } from "../utils/apiSync";
 import { useSstrData } from "../context/SstrDataContext";
 import { PRODUCT_DATABASE, getProductsDatabase, calculateItemValue, calculateItemHL, calculateRequestValueAndHL, getUnitLabel } from "../data/products";
-import { getPdvDatabase } from "../data/pdvData";
+import { getPdvDatabase, clearPdvCache } from "../data/pdvData";
 import { getHectoFactor, calculateHL } from "../utils/hectoFactors";
 import { exportRegistrationPdf, generatePdfFilename, NETWORK_REGISTROS_PATH } from "../utils/pdfGenerator";
 import { exportFilteredRequestsExcel } from "../utils/excelExport";
@@ -48,7 +48,9 @@ import {
   Undo2,
   Download,
   Maximize2,
-  Minimize2
+  Minimize2,
+  Store,
+  UserPlus
 } from "lucide-react";
 
 // Helper to check if a request or any of its items is a "Falta de SKU Fechado / Completo"
@@ -106,13 +108,38 @@ const isTrocaReq = (req: PendingRequest): boolean => {
 };
 
 // Helper to parse inversion product string into code, full product description, quantity and full formatted text
-export const parseInversionProduct = (str: string | undefined, defaultQty: number = 1) => {
-  if (!str) return { code: "INVERSÃO", name: "Produto Não Especificado", qty: defaultQty, fullText: "INVERSÃO - Produto Não Especificado (Qtd: 1)" };
+export const parseInversionProduct = (str: string | undefined, defaultQty: number = 1, defaultUm?: string) => {
+  let qty = Math.max(1, defaultQty || 1);
+  let um = (defaultUm || "sku").toLowerCase().trim();
+  if (um === "cx" || um === "caixa") um = "sku";
+
+  if (!str) {
+    const umLabel = um === "und" || um === "un" ? "UND" : "SKU";
+    return {
+      code: "INVERSÃO",
+      name: "Produto Não Especificado",
+      qty,
+      um,
+      fullText: `INVERSÃO - Produto Não Especificado (Qtd: ${qty} ${umLabel})`
+    };
+  }
   
-  let qty = defaultQty;
-  const qtyMatch = str.match(/\(Qtd:\s*(\d+)/i);
+  const qtyMatch = str.match(/\(Qtd:\s*(\d+)(?:\s*([a-zA-Z]+))?/i);
   if (qtyMatch) {
-    qty = parseInt(qtyMatch[1], 10);
+    const parsedQty = parseInt(qtyMatch[1], 10);
+    if (defaultQty > 1) {
+      qty = defaultQty;
+    } else if (parsedQty > 0) {
+      qty = parsedQty;
+    }
+    if (qtyMatch[2]) {
+      const parsedUm = qtyMatch[2].toLowerCase();
+      if (parsedUm === "und" || parsedUm === "un" || parsedUm === "unidade" || parsedUm === "unidades") {
+        um = "und";
+      } else {
+        um = "sku";
+      }
+    }
   }
 
   const cleanStr = str.replace(/\(Qtd:[^)]+\)/i, "").trim();
@@ -148,9 +175,10 @@ export const parseInversionProduct = (str: string | undefined, defaultQty: numbe
   }
 
   const codeDisplay = code !== "INVERSÃO" ? `#${code}` : code;
-  const fullText = `${codeDisplay} - ${name} (Qtd: ${qty})`;
+  const umLabel = um === "und" || um === "un" ? "UND" : "SKU";
+  const fullText = `${codeDisplay} - ${name} (Qtd: ${qty} ${umLabel})`;
 
-  return { code, name, qty, fullText };
+  return { code, name, qty, um, fullText };
 };
 
 // Helper to reliably extract items with codes and descriptions for inspect modal
@@ -458,26 +486,41 @@ const formatCurrency = (val: number) => {
 const globallyAttemptedPdfs = new Set<string>();
 let isPdfWorkerActive = false;
 
-export default function PendingRequestsTab() {
+interface PendingRequestsTabProps {
+  onNavigateToCadastroNb?: (nbCode?: string) => void;
+  onNavigateToCadastroColaborador?: () => void;
+}
+
+export default function PendingRequestsTab({
+  onNavigateToCadastroNb,
+  onNavigateToCadastroColaborador
+}: PendingRequestsTabProps = {}) {
   const { 
     pendingRequests: requests, 
     records: promaxRecords, 
     vales: valesHistorico, 
     repsList, 
     motoristasList,
+    crewList,
+    customPdvs,
     savePendingRequest,
     deletePendingRequest,
     saveValeEntry,
     deleteValeEntry
   } = useSstrData();
 
+  const activeCrewList = useMemo(
+    () => (crewList && crewList.length > 0 ? crewList : LISTA_CREW),
+    [crewList]
+  );
+
   // Client-side sequential processor for compiling PDFs on demand via server API without saturating streams
   useEffect(() => {
     // Find requests that are concluded and need a compiled PDF and haven't been attempted yet
     const pendingCompilations = requests.filter(req => {
       const isConcluded = req.statusPromax === "cadastrado" || req.faltaBaixa === true;
-      const hasImage = req.fotoUrl && typeof req.fotoUrl === "string";
-      const isAlreadyPdf = hasImage && (req.fotoUrl.endsWith(".pdf") || req.fotoUrl.includes("pdf_finalizada_"));
+      const hasImage = req.fotoUrl && typeof req.fotoUrl === "string" && (req.fotoUrl.startsWith("/api/uploads/") || req.fotoUrl.startsWith("data:image/"));
+      const isAlreadyPdf = hasImage && (req.fotoUrl!.endsWith(".pdf") || req.fotoUrl!.includes("pdf_finalizada_"));
       return isConcluded && hasImage && !isAlreadyPdf && !globallyAttemptedPdfs.has(req.id);
     });
 
@@ -502,7 +545,7 @@ export default function PendingRequestsTab() {
               const data = await res.json();
               if (data.success && data.url) {
                 const itemToUpdate = requests.find(item => item.id === requestId);
-                if (itemToUpdate) {
+                if (itemToUpdate && itemToUpdate.fotoUrl !== data.url && !itemToUpdate.fotoUrl?.endsWith(".pdf")) {
                   await savePendingRequest({ ...itemToUpdate, fotoUrl: data.url });
                 }
               }
@@ -510,8 +553,8 @@ export default function PendingRequestsTab() {
           } catch (err: any) {
             console.warn(`[PDF-WORKER] Background compile attempt failed for ${requestId}:`, err?.message || err);
           }
-          // Non-blocking 250ms delay between compilations to keep UI and network smooth
-          await new Promise(resolve => setTimeout(resolve, 250));
+          // Non-blocking 450ms delay between compilations to keep UI and database writes calm
+          await new Promise(resolve => setTimeout(resolve, 450));
         }
       } finally {
         isPdfWorkerActive = false;
@@ -759,6 +802,7 @@ export default function PendingRequestsTab() {
 
   useEffect(() => {
     if (selectedPrintDoc) {
+      clearPdvCache();
       const cast = selectedPrintDoc.request as any;
       const pdvDb = getPdvDatabase();
       const clientInfo = getClientDetails(selectedPrintDoc.request.nb, pdvDb, promaxRecords);
@@ -774,7 +818,7 @@ export default function PendingRequestsTab() {
       setCustomPrintDocumento("");
       setCustomPrintEndereco("");
     }
-  }, [selectedPrintDoc, promaxRecords]);
+  }, [selectedPrintDoc, promaxRecords, customPdvs]);
 
   const handleUpdatePrintCidade = (newCity: string) => {
     setCustomPrintCidade(newCity);
@@ -969,7 +1013,9 @@ export default function PendingRequestsTab() {
           quantidade: req.quantidade || 1,
           unidadeMedida: req.unidadeMedida || "cx",
           hectolitros: req.hectolitros || 0.1200,
-          motivo: req.motivo || "Falta de SKU"
+          motivo: req.motivo || "Falta de SKU",
+          produtoAhEnviar: (req as any).produtoAhEnviar,
+          produtoARecolher: (req as any).produtoARecolher
         } as RequestItem
       ];
 
@@ -993,6 +1039,7 @@ export default function PendingRequestsTab() {
         const umStr = (it.unidadeMedida || req.unidadeMedida || req.um || "cx").toLowerCase().trim();
         const isUnd = umStr === "und" || umStr === "un" || umStr === "unidade" || umStr === "unidades";
         const um = isUnd ? "und" : "cx";
+        const umLabel = isUnd ? "un" : "sku";
 
         // Determine official box price
         let officialBoxPrice = dbProduct?.valor || 0;
@@ -1015,7 +1062,33 @@ export default function PendingRequestsTab() {
           displayPrice = isUnd ? (officialBoxPrice / embalagem) : officialBoxPrice;
         }
 
-        const qty = Number(it.quantidade) || 1;
+        // Determine quantity: if it.quantidade > 1, use it. If it.quantidade <= 1 but produtoAhEnviar has quantity, extract it
+        let qty = Number(it.quantidade) || 1;
+        if (it.produtoAhEnviar) {
+          const qMatch = it.produtoAhEnviar.match(/\(Qtd:\s*(\d+)/i);
+          if (qMatch && Number(it.quantidade) <= 1) {
+            const parsed = parseInt(qMatch[1], 10);
+            if (parsed > 0) qty = parsed;
+          }
+        } else if (it.produtoARecolher) {
+          const qMatch = it.produtoARecolher.match(/\(Qtd:\s*(\d+)/i);
+          if (qMatch && Number(it.quantidade) <= 1) {
+            const parsed = parseInt(qMatch[1], 10);
+            if (parsed > 0) qty = parsed;
+          }
+        }
+
+        let produtoAhEnviar = it.produtoAhEnviar;
+        if (produtoAhEnviar) {
+          const cleanSend = produtoAhEnviar.replace(/\(Qtd:[^)]+\)/i, "").trim();
+          produtoAhEnviar = `${cleanSend} (Qtd: ${qty} ${umLabel})`;
+        }
+        let produtoARecolher = it.produtoARecolher;
+        if (produtoARecolher) {
+          const cleanRec = produtoARecolher.replace(/\(Qtd:[^)]+\)/i, "").trim();
+          produtoARecolher = `${cleanRec} (Qtd: ${qty} ${umLabel})`;
+        }
+
         const hl = calculateItemHL({
           item: itemCode,
           quantidade: qty,
@@ -1030,7 +1103,9 @@ export default function PendingRequestsTab() {
           quantidade: qty,
           unidadeMedida: um,
           hectolitros: hl,
-          customUnitPrice: Number(displayPrice.toFixed(2))
+          customUnitPrice: Number(displayPrice.toFixed(2)),
+          ...(produtoAhEnviar ? { produtoAhEnviar } : {}),
+          ...(produtoARecolher ? { produtoARecolher } : {})
         };
       }));
 
@@ -1231,6 +1306,17 @@ export default function PendingRequestsTab() {
         }
       }
 
+      // Synchronize inversion strings with new quantity and unit
+      const umLabel = isUnd ? "un" : "sku";
+      if (item.produtoAhEnviar) {
+        const cleanSend = item.produtoAhEnviar.replace(/\(Qtd:[^)]+\)/i, "").trim();
+        item.produtoAhEnviar = `${cleanSend} (Qtd: ${qty} ${umLabel})`;
+      }
+      if (item.produtoARecolher) {
+        const cleanRec = item.produtoARecolher.replace(/\(Qtd:[^)]+\)/i, "").trim();
+        item.produtoARecolher = `${cleanRec} (Qtd: ${qty} ${umLabel})`;
+      }
+
       item.hectolitros = calculateItemHL({
         codigo: code,
         quantidade: qty,
@@ -1261,6 +1347,7 @@ export default function PendingRequestsTab() {
       const umStr = String(it.unidadeMedida || req.unidadeMedida || "cx").toLowerCase().trim();
       const isUnd = umStr === "und" || umStr === "un" || umStr === "unidade" || umStr === "unidades";
       const um = isUnd ? "und" : "cx";
+      const umLabel = isUnd ? "un" : "sku";
 
       let boxPrice = dbProduct?.valor || 0;
       if (!boxPrice || boxPrice <= 0) {
@@ -1288,13 +1375,26 @@ export default function PendingRequestsTab() {
         fatorHecto: it.fatorHecto
       });
 
+      let produtoAhEnviar = it.produtoAhEnviar;
+      if (produtoAhEnviar) {
+        const cleanSend = produtoAhEnviar.replace(/\(Qtd:[^)]+\)/i, "").trim();
+        produtoAhEnviar = `${cleanSend} (Qtd: ${qty} ${umLabel})`;
+      }
+      let produtoARecolher = it.produtoARecolher;
+      if (produtoARecolher) {
+        const cleanRec = produtoARecolher.replace(/\(Qtd:[^)]+\)/i, "").trim();
+        produtoARecolher = `${cleanRec} (Qtd: ${qty} ${umLabel})`;
+      }
+
       return {
         ...it,
         item: itemCode,
         quantidade: qty,
         unidadeMedida: um,
         customUnitPrice: displayPrice,
-        hectolitros: hl
+        hectolitros: hl,
+        ...(produtoAhEnviar ? { produtoAhEnviar } : {}),
+        ...(produtoARecolher ? { produtoARecolher } : {})
       };
     });
 
@@ -1307,7 +1407,9 @@ export default function PendingRequestsTab() {
       items: updatedItems,
       quantidade: totalQty,
       hectolitros: totalHl,
-      unidadeMedida: updatedItems[0]?.unidadeMedida || req.unidadeMedida || "cx"
+      unidadeMedida: updatedItems[0]?.unidadeMedida || req.unidadeMedida || "cx",
+      ...(updatedItems[0]?.produtoAhEnviar ? { produtoAhEnviar: updatedItems[0].produtoAhEnviar } : {}),
+      ...(updatedItems[0]?.produtoARecolher ? { produtoARecolher: updatedItems[0].produtoARecolher } : {})
     };
 
     if (selectedPrintDoc.type === "vale" && printValeCrew.length > 0) {
@@ -1709,14 +1811,16 @@ export default function PendingRequestsTab() {
         setCreateError("Especifique o Produto que deve ir e o Produto que deve ser recolhido para Inversão.");
         return;
       }
-      const qty = parseInt(reqQuantidade) || 1;
+      const qty = parseInt(reqInversaoIrQtd) || parseInt(reqQuantidade) || 1;
       const irQtd = parseInt(reqInversaoIrQtd) || qty;
       const recolherQtd = parseInt(reqInversaoRecolherQtd) || qty;
+      const um = reqUnidade === "und" ? "und" : "cx";
+      const unitLabel = um === "und" ? "un" : "sku";
 
       // try to locate code
-      const prodCode = reqItem.trim() || "INVERSÃO";
-      const productDef = PRODUCT_DATABASE.find(p => p.codigo === prodCode);
-      const factor = productDef?.fatorHecto || 0;
+      const prodCode = reqItem.trim() || (reqInversaoIr.match(/^#?(\d+)/)?.[1]) || "INVERSÃO";
+      const productDef = PRODUCT_DATABASE.find(p => p.codigo === prodCode || p.codigo === prodCode.replace(/^0+/, ""));
+      const factor = productDef?.fatorHecto || 0.0800;
       const calculatedHl = Number((qty * factor).toFixed(4));
 
       const newItem = {
@@ -1724,11 +1828,12 @@ export default function PendingRequestsTab() {
         itemCode: prodCode,
         itemDesc: productDef ? productDef.descricao : `Inversão: ${reqInversaoIr.trim()} 🔄 ${reqInversaoRecolher.trim()}`,
         quantidade: qty,
+        unidadeMedida: um,
         motivo: "Inversão",
         fatorHecto: factor,
         hectolitros: calculatedHl,
-        produtoAhEnviar: `${reqInversaoIr.trim()} (Qtd: ${irQtd} un)`,
-        produtoARecolher: `${reqInversaoRecolher.trim()} (Qtd: ${recolherQtd} un)`
+        produtoAhEnviar: `${reqInversaoIr.trim()} (Qtd: ${irQtd} ${unitLabel})`,
+        produtoARecolher: `${reqInversaoRecolher.trim()} (Qtd: ${recolherQtd} ${unitLabel})`
       };
 
       setReqDraftItems([...reqDraftItems, newItem]);
@@ -1852,12 +1957,14 @@ export default function PendingRequestsTab() {
           setCreateError("Sua lista de itens está vazia. Adicione o item à lista ou complete os campos de Inversão.");
           return;
         }
-        const qty = parseInt(reqQuantidade) || 1;
+        const qty = parseInt(reqInversaoIrQtd) || parseInt(reqQuantidade) || 1;
         const irQtd = parseInt(reqInversaoIrQtd) || qty;
         const recolherQtd = parseInt(reqInversaoRecolherQtd) || qty;
-        const prodCode = reqItem.trim() || "INVERSÃO";
-        const productDef = PRODUCT_DATABASE.find(p => p.codigo === prodCode);
-        const factor = productDef?.fatorHecto || 0;
+        const um = reqUnidade === "und" ? "und" : "cx";
+        const unitLabel = um === "und" ? "un" : "sku";
+        const prodCode = reqItem.trim() || (reqInversaoIr.match(/^#?(\d+)/)?.[1]) || "INVERSÃO";
+        const productDef = PRODUCT_DATABASE.find(p => p.codigo === prodCode || p.codigo === prodCode.replace(/^0+/, ""));
+        const factor = productDef?.fatorHecto || 0.0800;
         const calculatedHl = Number((qty * factor).toFixed(4));
 
         finalDrafts.push({
@@ -1865,11 +1972,12 @@ export default function PendingRequestsTab() {
           itemCode: prodCode,
           itemDesc: productDef ? productDef.descricao : `Inversão: ${reqInversaoIr.trim()} 🔄 ${reqInversaoRecolher.trim()}`,
           quantidade: qty,
+          unidadeMedida: um,
           motivo: "Inversão",
           fatorHecto: factor,
           hectolitros: calculatedHl,
-          produtoAhEnviar: `${reqInversaoIr.trim()} (Qtd: ${irQtd} un)`,
-          produtoARecolher: `${reqInversaoRecolher.trim()} (Qtd: ${recolherQtd} un)`
+          produtoAhEnviar: `${reqInversaoIr.trim()} (Qtd: ${irQtd} ${unitLabel})`,
+          produtoARecolher: `${reqInversaoRecolher.trim()} (Qtd: ${recolherQtd} ${unitLabel})`
         });
       } else {
         if (!reqItem.trim() || !reqQuantidade.trim()) {
@@ -1942,7 +2050,7 @@ export default function PendingRequestsTab() {
       // Retrieve driver detail
       let driverCpf = "";
       if (reqMotorista) {
-        const found = LISTA_CREW.find(c => c.nome === reqMotorista);
+        const found = activeCrewList.find(c => c.nome === reqMotorista) || LISTA_CREW.find(c => c.nome === reqMotorista);
         if (found) driverCpf = found.cpf;
       }
 
@@ -2219,6 +2327,8 @@ export default function PendingRequestsTab() {
                   .space-y-4 > :not([hidden]) ~ :not([hidden]) { margin-top: 4px !important; }
                   .pb-4 { padding-bottom: 4px !important; }
                   table td, table th { padding: 4px 6px !important; }
+                  .no-print { display: none !important; }
+                  .print-only { display: inline-block !important; }
                 </style>
               </head>
               <body class="bg-white text-black">
@@ -5069,37 +5179,87 @@ export default function PendingRequestsTab() {
 
                 {/* Driver */}
                 <div className="space-y-1">
-                  <label className="text-[10px] font-bold text-slate-400 font-mono uppercase tracking-wider block">Motorista (Rota):</label>
-                  <select
-                    value={reqMotorista}
-                    onChange={(e) => setReqMotorista(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 h-10 text-xs font-semibold text-slate-300 focus:outline-none focus:border-emerald-500 cursor-pointer"
-                  >
-                    <option value="">-- Selecione o Motorista --</option>
-                    {LISTA_CREW.filter(c => c.cargo.toLowerCase().includes("motorista")).map((c, cIdx) => (
-                      <option key={`drv_${c.cpf || c.nome}_${cIdx}`} value={c.nome}>
-                        {c.nome} ({c.cargo})
-                      </option>
-                    ))}
-                  </select>
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-[10px] font-bold text-slate-400 font-mono uppercase tracking-wider block">Motorista (Rota):</label>
+                    {onNavigateToCadastroColaborador && (
+                      <button
+                        type="button"
+                        onClick={onNavigateToCadastroColaborador}
+                        title="Motorista não cadastrado na base? Ir para Cadastro de Colaboradores"
+                        className="inline-flex items-center gap-1 text-[9.5px] font-mono font-bold text-indigo-400 hover:text-indigo-300 cursor-pointer transition-colors"
+                      >
+                        <UserPlus className="w-3 h-3" />
+                        <span>Cadastrar</span>
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <select
+                      value={reqMotorista}
+                      onChange={(e) => setReqMotorista(e.target.value)}
+                      className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 h-10 text-xs font-semibold text-slate-300 focus:outline-none focus:border-emerald-500 cursor-pointer"
+                    >
+                      <option value="">-- Selecione o Motorista --</option>
+                      {activeCrewList.filter(c => c.cargo.toLowerCase().includes("motorista")).map((c, cIdx) => (
+                        <option key={`drv_${c.cpf || c.nome}_${cIdx}`} value={c.nome}>
+                          {c.nome} ({c.cargo})
+                        </option>
+                      ))}
+                    </select>
+                    {onNavigateToCadastroColaborador && (
+                      <button
+                        type="button"
+                        onClick={onNavigateToCadastroColaborador}
+                        title="Motorista não está na lista? Ir para tela de Cadastro de Colaborador"
+                        className="h-10 px-2.5 bg-indigo-950/70 hover:bg-indigo-600 border border-indigo-800/70 hover:border-indigo-400 text-indigo-300 hover:text-white rounded-xl flex items-center justify-center shrink-0 transition-all cursor-pointer shadow-sm"
+                      >
+                        <UserPlus className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
                 </div>
 
                 {/* Assistants */}
                 <div className="space-y-1">
-                  <label className="text-[10px] font-bold text-slate-400 font-mono uppercase tracking-wider block">Ajudante 1:</label>
-                  <select
-                    value={reqAjudante1}
-                    onChange={(e) => setReqAjudante1(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 h-10 text-xs font-semibold text-slate-300 focus:outline-none focus:border-emerald-500 cursor-pointer"
-                  >
-                    <option value="">-- Selecione o Ajudante 1 --</option>
-                    <option value="Não possui">Não possui</option>
-                    {LISTA_CREW.filter(c => c.cargo.toLowerCase().includes("ajudante") || c.cargo.toLowerCase().includes("auxiliar")).map((c, cIdx) => (
-                      <option key={`aj_${c.cpf || c.nome}_${cIdx}`} value={c.nome}>
-                        {c.nome}
-                      </option>
-                    ))}
-                  </select>
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-[10px] font-bold text-slate-400 font-mono uppercase tracking-wider block">Ajudante 1:</label>
+                    {onNavigateToCadastroColaborador && (
+                      <button
+                        type="button"
+                        onClick={onNavigateToCadastroColaborador}
+                        title="Ajudante não cadastrado na base? Ir para Cadastro de Colaboradores"
+                        className="inline-flex items-center gap-1 text-[9.5px] font-mono font-bold text-indigo-400 hover:text-indigo-300 cursor-pointer transition-colors"
+                      >
+                        <UserPlus className="w-3 h-3" />
+                        <span>Cadastrar</span>
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <select
+                      value={reqAjudante1}
+                      onChange={(e) => setReqAjudante1(e.target.value)}
+                      className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 h-10 text-xs font-semibold text-slate-300 focus:outline-none focus:border-emerald-500 cursor-pointer"
+                    >
+                      <option value="">-- Selecione o Ajudante 1 --</option>
+                      <option value="Não possui">Não possui</option>
+                      {activeCrewList.filter(c => c.cargo.toLowerCase().includes("ajudante") || c.cargo.toLowerCase().includes("auxiliar")).map((c, cIdx) => (
+                        <option key={`aj_${c.cpf || c.nome}_${cIdx}`} value={c.nome}>
+                          {c.nome}
+                        </option>
+                      ))}
+                    </select>
+                    {onNavigateToCadastroColaborador && (
+                      <button
+                        type="button"
+                        onClick={onNavigateToCadastroColaborador}
+                        title="Ajudante não está na lista? Ir para tela de Cadastro de Colaborador"
+                        className="h-10 px-2.5 bg-indigo-950/70 hover:bg-indigo-600 border border-indigo-800/70 hover:border-indigo-400 text-indigo-300 hover:text-white rounded-xl flex items-center justify-center shrink-0 transition-all cursor-pointer shadow-sm"
+                      >
+                        <UserPlus className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
 
@@ -5125,14 +5285,26 @@ export default function PendingRequestsTab() {
                   <label className="text-[10px] font-bold text-slate-400 font-mono uppercase tracking-wider block">
                     Cód. Cliente (NB) <span className="text-red-500">*</span>:
                   </label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="Ex: 504030"
-                    value={reqNb}
-                    onChange={(e) => setReqNb(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 h-10 text-xs font-mono text-slate-200 placeholder:text-slate-700 focus:outline-none focus:border-emerald-500"
-                  />
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      required
+                      placeholder="Ex: 504030"
+                      value={reqNb}
+                      onChange={(e) => setReqNb(e.target.value)}
+                      className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 h-10 text-xs font-mono text-slate-200 placeholder:text-slate-700 focus:outline-none focus:border-emerald-500"
+                    />
+                    {onNavigateToCadastroNb && sectorLoadingInfo && !sectorLoadingInfo.isRegistered && (
+                      <button
+                        type="button"
+                        onClick={() => onNavigateToCadastroNb(reqNb.trim())}
+                        title="NB não cadastrado na base! Ir para tela de Cadastro de NB (PDV)"
+                        className="h-10 px-2.5 bg-amber-500/15 hover:bg-indigo-600 border border-amber-500/60 hover:border-indigo-400 text-amber-300 hover:text-white rounded-xl flex items-center justify-center shrink-0 transition-all cursor-pointer shadow-sm"
+                      >
+                        <Store className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
                   {sectorLoadingInfo && (
                     <div className="space-y-1.5 mt-1.5 font-sans leading-tight text-[11px]">
                       {sectorLoadingInfo.isRegistered ? (
@@ -5155,10 +5327,23 @@ export default function PendingRequestsTab() {
                           )}
                         </div>
                       ) : (
-                        <div className="bg-slate-900 border border-slate-800 p-2.5 rounded-xl space-y-1">
-                          <span className="text-amber-400 block font-semibold text-[11px]">
-                            ⚠️ NB não cadastrado no banco do PDV.
-                          </span>
+                        <div className="bg-slate-900 border border-slate-800 p-2.5 rounded-xl space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-amber-400 block font-semibold text-[11px]">
+                              ⚠️ NB não cadastrado no banco do PDV.
+                            </span>
+                            {onNavigateToCadastroNb && (
+                              <button
+                                type="button"
+                                onClick={() => onNavigateToCadastroNb(reqNb.trim())}
+                                title="Ir para a tela de cadastro de NB (PDV)"
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg font-mono font-bold text-[10px] shrink-0 cursor-pointer transition-all shadow-sm"
+                              >
+                                <Store className="w-3.5 h-3.5" />
+                                <span>Cadastrar NB</span>
+                              </button>
+                            )}
+                          </div>
                           {sectorLoadingInfo.clientCity ? (
                             <span className="text-emerald-400 font-bold block flex items-center gap-1.5 text-[11px] pt-0.5">
                               <span className="text-amber-300 shrink-0">📍 CIDADE DO PDV (registros):</span>
@@ -5437,14 +5622,19 @@ export default function PendingRequestsTab() {
                     </div>
 
                     {/* Quantities for Inversion */}
-                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4.5">
+                    <div className="grid grid-cols-1 md:grid-cols-4 gap-3 items-end">
                       <div className="space-y-1">
                         <label className="text-[10px] font-bold text-slate-400 font-mono uppercase tracking-wider block">Qtd do SKU a Enviar:</label>
                         <input
                           type="number"
-                          placeholder="Falta/Inversão IR"
+                          min="1"
+                          placeholder="Qtd Enviar (Ex: 2)"
                           value={reqInversaoIrQtd}
-                          onChange={(e) => setReqInversaoIrQtd(e.target.value)}
+                          onChange={(e) => {
+                            setReqInversaoIrQtd(e.target.value);
+                            if (!reqInversaoRecolherQtd) setReqInversaoRecolherQtd(e.target.value);
+                            setReqQuantidade(e.target.value);
+                          }}
                           className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 h-10 text-xs text-slate-200 placeholder:text-slate-700 font-mono focus:outline-none focus:border-emerald-500"
                         />
                       </div>
@@ -5453,14 +5643,27 @@ export default function PendingRequestsTab() {
                         <label className="text-[10px] font-bold text-slate-400 font-mono uppercase tracking-wider block">Qtd do SKU a Recolher:</label>
                         <input
                           type="number"
-                          placeholder="Sobra/Inversão Recolher"
+                          min="1"
+                          placeholder="Qtd Recolher (Ex: 2)"
                           value={reqInversaoRecolherQtd}
                           onChange={(e) => setReqInversaoRecolherQtd(e.target.value)}
                           className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 h-10 text-xs text-slate-200 placeholder:text-slate-700 font-mono focus:outline-none focus:border-emerald-500"
                         />
                       </div>
 
-                      <div className="flex items-end">
+                      <div className="space-y-1">
+                        <label className="text-[10px] font-bold text-slate-400 font-mono uppercase tracking-wider block">Unidade:</label>
+                        <select
+                          value={reqUnidade}
+                          onChange={(e) => setReqUnidade(e.target.value as "sku" | "und")}
+                          className="w-full bg-slate-900 border border-slate-800 rounded-xl px-3 h-10 text-xs text-slate-200 font-mono focus:outline-none focus:border-emerald-500 cursor-pointer font-bold"
+                        >
+                          <option value="sku">SKU (Caixa Fechada)</option>
+                          <option value="und">UND (Unidade Avulsa)</option>
+                        </select>
+                      </div>
+
+                      <div>
                         <button
                           type="button"
                           onClick={handleAddReqDraftItem}
@@ -5679,6 +5882,7 @@ export default function PendingRequestsTab() {
               onUpdateValeStatus={handleUpdateValeStatus}
               onCreateAvulsoVale={handleCreateAvulsoVale}
               openAvulsoTrigger={openAvulsoTrigger}
+              onNavigateToCadastroColaborador={onNavigateToCadastroColaborador}
               onInspectRequest={(vale) => {
                 const req = vale.originalRequest || requests.find(r => r.id === vale.requestId || (r.nf && r.nf !== "N0-NF" && r.nf === vale.nf));
                 if (req) {
@@ -7469,12 +7673,36 @@ export default function PendingRequestsTab() {
               {/* Client & PDV Card */}
               {(() => {
                 const pdvDb = getPdvDatabase();
-                const pdv = pdvDb[inspectRequest.nb];
+                const cleanNb = (inspectRequest.nb || "").trim();
+                let pdv = pdvDb[cleanNb];
+                if (!pdv && cleanNb) {
+                  const nbAsNum = parseInt(cleanNb, 10);
+                  if (!isNaN(nbAsNum)) {
+                    const foundKey = Object.keys(pdvDb).find(k => parseInt(k, 10) === nbAsNum);
+                    if (foundKey) pdv = pdvDb[foundKey];
+                  }
+                }
                 const clientName = pdv?.razaoSocial || `PDV #${inspectRequest.nb}`;
                 const clientFantasia = pdv?.nomeFantasia;
                 return (
                   <div className="p-3.5 bg-slate-900/90 rounded-xl border border-slate-800 space-y-1.5">
-                    <span className="text-[9.5px] uppercase font-mono font-bold text-slate-400">Ponto de Venda (PDV):</span>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[9.5px] uppercase font-mono font-bold text-slate-400">Ponto de Venda (PDV):</span>
+                      {!pdv && onNavigateToCadastroNb && cleanNb && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setInspectRequest(null);
+                            onNavigateToCadastroNb(cleanNb);
+                          }}
+                          title="NB não cadastrado! Ir para tela de Cadastro de NB (PDV)"
+                          className="inline-flex items-center gap-1 px-2 py-0.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg font-mono font-bold text-[10px] cursor-pointer transition-all"
+                        >
+                          <Store className="w-3 h-3" />
+                          <span>NB não cadastrado • Cadastrar NB</span>
+                        </button>
+                      )}
+                    </div>
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
                       <div>
                         <h4 className="font-black text-sm text-slate-100 uppercase">{clientName}</h4>
@@ -8038,7 +8266,7 @@ export default function PendingRequestsTab() {
                                   </select>
 
                                   {/* Quick select from Pau Brasil team */}
-                                  <div className="flex-1 min-w-[260px] sm:min-w-[320px]">
+                                  <div className="flex-1 min-w-[260px] sm:min-w-[320px] flex items-center gap-2">
                                     <select
                                       value=""
                                       onChange={(e) => {
@@ -8050,16 +8278,29 @@ export default function PendingRequestsTab() {
                                     >
                                       <option value="">🔍 Buscar na Base de Colaboradores Pau Brasil...</option>
                                       <optgroup label="🚚 Motoristas de Distribuição">
-                                        {DEFAULT_LISTA_CREW.filter(c => c.cargo.includes("MOTORISTA")).map((m, mIdx) => (
+                                        {activeCrewList.filter(c => c.cargo.toUpperCase().includes("MOTORISTA")).map((m, mIdx) => (
                                           <option key={`ef_m_${m.cpf || m.nome}_${mIdx}`} value={m.nome}>{m.nome} ({m.cargo})</option>
                                         ))}
                                       </optgroup>
                                       <optgroup label="👥 Ajudantes de Distribuição">
-                                        {DEFAULT_LISTA_CREW.filter(c => c.cargo.includes("AJUDANTE")).map((a, aIdx) => (
+                                        {activeCrewList.filter(c => c.cargo.toUpperCase().includes("AJUDANTE") || c.cargo.toUpperCase().includes("AUXILIAR")).map((a, aIdx) => (
                                           <option key={`ef_a_${a.cpf || a.nome}_${aIdx}`} value={a.nome}>{a.nome} ({a.cargo})</option>
                                         ))}
                                       </optgroup>
                                     </select>
+                                    {onNavigateToCadastroColaborador && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setEditingFalta(null);
+                                          onNavigateToCadastroColaborador();
+                                        }}
+                                        title="Colaborador não cadastrado? Ir para Cadastro de Colaboradores"
+                                        className="h-11 px-3 bg-indigo-950/70 hover:bg-indigo-600 border-2 border-indigo-800/80 hover:border-indigo-400 text-indigo-300 hover:text-white rounded-xl flex items-center justify-center shrink-0 transition-all cursor-pointer shadow-sm"
+                                      >
+                                        <UserPlus className="w-4 h-4" />
+                                      </button>
+                                    )}
                                   </div>
                                 </div>
 
@@ -8131,6 +8372,22 @@ export default function PendingRequestsTab() {
                                   />
                                 </div>
                               </div>
+                              {onNavigateToCadastroColaborador && member.name.trim() && !isX && member.name.trim().toUpperCase() !== "NÃO POSSUI" && !activeCrewList.some(c => c.nome.trim().toUpperCase() === member.name.trim().toUpperCase()) && (
+                                <div className="mt-2 flex items-center justify-between gap-2 bg-amber-950/40 border border-amber-700/50 rounded-xl px-3 py-2 text-xs">
+                                  <span className="text-amber-300 font-semibold">⚠️ Colaborador não cadastrado na base oficial.</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingFalta(null);
+                                      onNavigateToCadastroColaborador();
+                                    }}
+                                    className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg font-mono font-bold text-[11px] cursor-pointer transition-all shrink-0"
+                                  >
+                                    <UserPlus className="w-3.5 h-3.5" />
+                                    <span>Cadastrar Colaborador</span>
+                                  </button>
+                                </div>
+                              )}
                             </div>
                           );
                         })}
@@ -8189,48 +8446,8 @@ export default function PendingRequestsTab() {
         const cast = req as any;
         const isVale = selectedPrintDoc.type === "vale";
 
-        const parseProductString = (str: string | undefined, defaultQty: number) => {
-          if (!str) return { code: "INVERSÃO", name: "Produto Não Especificado", qty: defaultQty };
-          
-          let qty = defaultQty;
-          const qtyMatch = str.match(/\(Qtd:\s*(\d+)/i);
-          if (qtyMatch) {
-            qty = parseInt(qtyMatch[1], 10);
-          }
-
-          const cleanStr = str.replace(/\(Qtd:[^)]+\)/i, "").trim();
-
-          let code = "INVERSÃO";
-          let name = "";
-
-          const match = cleanStr.match(/^#?(\d+)\s*[-:]?\s*(.*)$/);
-          if (match) {
-            code = match[1];
-            name = match[2] ? match[2].trim() : "";
-          } else if (/^\d+$/.test(cleanStr)) {
-            code = cleanStr;
-            name = "";
-          } else {
-            name = cleanStr;
-          }
-
-          if (name.startsWith("-")) {
-            name = name.substring(1).trim();
-          }
-
-          // Lookup in PRODUCT_DATABASE if name is empty, generic, dash, or equal to code
-          const dbP = PRODUCT_DATABASE.find(p => p.codigo === code || p.codigo === code.replace(/^0+/, ""));
-          if (dbP) {
-            if (!name || name === code || name.toUpperCase() === "INVERSÃO" || name === "-" || name.toUpperCase() === "SKU COMPENSADO DE INVERSÃO") {
-              name = dbP.descricao;
-            }
-          }
-
-          if (!name) {
-            name = "PRODUTO SSTR";
-          }
-
-          return { code, name, qty };
+        const parseProductString = (str: string | undefined, defaultQty: number, defaultUm?: string) => {
+          return parseInversionProduct(str, defaultQty, defaultUm);
         };
         
         // Calculate items and pricing specifically for printable sheets
@@ -8527,7 +8744,7 @@ export default function PendingRequestsTab() {
 
                         <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
                           {/* Quick Select from Crew database */}
-                          <div className="sm:col-span-4">
+                          <div className="sm:col-span-4 flex items-center gap-1.5">
                             <select
                               value=""
                               onChange={(e) => {
@@ -8539,16 +8756,29 @@ export default function PendingRequestsTab() {
                             >
                               <option value="">-- Selecionar da Equipe Pau Brasil --</option>
                               <optgroup label="🚚 Motoristas de Distribuição">
-                                {DEFAULT_LISTA_CREW.filter(c => c.cargo.includes("MOTORISTA")).map((m, mIdx) => (
-                                  <option key={`${m.cpf}_${mIdx}`} value={m.nome}>{m.nome}</option>
+                                {activeCrewList.filter(c => c.cargo.toUpperCase().includes("MOTORISTA")).map((m, mIdx) => (
+                                  <option key={`${m.cpf || m.nome}_${mIdx}`} value={m.nome}>{m.nome}</option>
                                 ))}
                               </optgroup>
                               <optgroup label="👥 Ajudantes de Distribuição">
-                                {DEFAULT_LISTA_CREW.filter(c => c.cargo.includes("AJUDANTE")).map((a, aIdx) => (
-                                  <option key={`${a.cpf}_${aIdx}`} value={a.nome}>{a.nome}</option>
+                                {activeCrewList.filter(c => c.cargo.toUpperCase().includes("AJUDANTE") || c.cargo.toUpperCase().includes("AUXILIAR")).map((a, aIdx) => (
+                                  <option key={`${a.cpf || a.nome}_${aIdx}`} value={a.nome}>{a.nome}</option>
                                 ))}
                               </optgroup>
                             </select>
+                            {onNavigateToCadastroColaborador && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedPrintDoc(null);
+                                  onNavigateToCadastroColaborador();
+                                }}
+                                title="Colaborador não cadastrado? Ir para Cadastro de Colaboradores"
+                                className="p-1.5 bg-indigo-950/70 hover:bg-indigo-600 border border-indigo-800/80 text-indigo-300 hover:text-white rounded-lg shrink-0 transition-all cursor-pointer"
+                              >
+                                <UserPlus className="w-3.5 h-3.5" />
+                              </button>
+                            )}
                           </div>
 
                           {/* Name input */}
@@ -8573,6 +8803,22 @@ export default function PendingRequestsTab() {
                             />
                           </div>
                         </div>
+                        {onNavigateToCadastroColaborador && member.name.trim() && !isX && member.name.trim().toUpperCase() !== "NÃO POSSUI" && !activeCrewList.some(c => c.nome.trim().toUpperCase() === member.name.trim().toUpperCase()) && (
+                          <div className="mt-1.5 flex items-center justify-between gap-2 bg-amber-950/40 border border-amber-700/50 rounded-lg px-2.5 py-1 text-[10px]">
+                            <span className="text-amber-300 font-semibold">⚠️ Colaborador não encontrado na base.</span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSelectedPrintDoc(null);
+                                onNavigateToCadastroColaborador();
+                              }}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded font-mono font-bold text-[9.5px] cursor-pointer transition-all shrink-0"
+                            >
+                              <UserPlus className="w-3 h-3" />
+                              <span>Cadastrar</span>
+                            </button>
+                          </div>
+                        )}
                       </div>
                     );
                   })}
@@ -8666,6 +8912,9 @@ export default function PendingRequestsTab() {
                   .no-print {
                     display: none !important;
                   }
+                  .print-only {
+                    display: inline-block !important;
+                  }
                   .no-print-border {
                     border: none !important;
                     background: transparent !important;
@@ -8675,6 +8924,9 @@ export default function PendingRequestsTab() {
                     box-shadow: none !important;
                     width: auto !important;
                   }
+                }
+                .print-only {
+                  display: none;
                 }
               `}} />
 
@@ -8764,10 +9016,37 @@ export default function PendingRequestsTab() {
                 const clientInfo = getClientDetails(req.nb, pdvDb, promaxRecords);
                 const nbStr = (req.nb || "").trim();
                 const isFound = nbStr && (!!pdvDb[nbStr] || Object.keys(pdvDb).some(k => parseInt(k, 10) === parseInt(nbStr, 10)) || promaxRecords.some(r => (r.codigoCliente || "").trim() === nbStr));
+                const missingAddressOrDoc = !clientInfo.endereco?.trim() || !clientInfo.documento?.trim();
+                const effectiveDocumento = (customPrintDocumento || clientInfo.documento || "").trim();
+                const effectiveRua = (customPrintEndereco || clientInfo.endereco || "").trim();
+                const effectiveCidade = (customPrintCidade || clientInfo.municipio || "").trim();
+                const fullAddressFormatted = [
+                  effectiveRua,
+                  clientInfo.complemento?.trim(),
+                  clientInfo.bairro?.trim() ? `BAIRRO: ${clientInfo.bairro.trim()}` : "",
+                  effectiveCidade ? `${effectiveCidade} - ${(clientInfo.uf || "PB").trim()}` : "",
+                  clientInfo.cep?.trim() ? `CEP: ${clientInfo.cep.trim()}` : ""
+                ].filter(Boolean).join(", ");
 
                 return (
                   <div className="border border-gray-300 p-4 rounded mb-6 text-xs text-left bg-slate-50">
-                    <span className="text-slate-500 uppercase font-bold text-[9.5px] block border-b border-gray-200 pb-1 mb-2 tracking-wider">Dados cadastrais do Ponto de Venda (PDV):</span>
+                    <div className="flex items-center justify-between border-b border-gray-200 pb-1 mb-2 gap-2 flex-wrap">
+                      <span className="text-slate-500 uppercase font-bold text-[9.5px] tracking-wider">Dados cadastrais do Ponto de Venda (PDV):</span>
+                      {(!isFound || missingAddressOrDoc) && onNavigateToCadastroNb && nbStr && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedPrintDoc(null);
+                            onNavigateToCadastroNb(nbStr);
+                          }}
+                          title={!isFound ? "NB não cadastrado na base! Ir para tela de Cadastro de NB (PDV)" : "Completar endereço / CPF-CNPJ deste NB no cadastro"}
+                          className="no-print inline-flex items-center gap-1 px-2 py-0.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded font-mono font-bold text-[9.5px] cursor-pointer transition-all"
+                        >
+                          <Store className="w-3 h-3" />
+                          <span>{!isFound ? "NB não cadastrado • Cadastrar NB" : "Completar Endereço / CPF-CNPJ"}</span>
+                        </button>
+                      )}
+                    </div>
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-2 mb-2">
                       <p className="font-bold text-slate-900 flex items-center gap-1">
                         <span>Razão Social:</span>
@@ -8802,7 +9081,7 @@ export default function PendingRequestsTab() {
                       <p>Código SSTR (NB): <strong className="text-black font-mono">{req.nb}</strong></p>
                       <p className="flex items-center gap-1">
                         <span>CPF/CNPJ:</span>
-                        {!isFound ? (
+                        {!isFound || !clientInfo.documento?.trim() ? (
                           <input
                             type="text"
                             value={customPrintDocumento}
@@ -8811,7 +9090,7 @@ export default function PendingRequestsTab() {
                             className="font-mono text-black uppercase bg-amber-50/30 hover:bg-amber-100/50 focus:bg-white border-b border-gray-300 hover:border-indigo-400 focus:border-indigo-600 focus:outline-none px-1 rounded text-xs leading-none transition-colors w-full max-w-[180px] no-print-border font-sans"
                           />
                         ) : (
-                          <strong className="text-black font-mono">{customPrintDocumento || clientInfo.documento || "NÃO CONSTA"}</strong>
+                          <strong className="text-black font-mono">{effectiveDocumento || "NÃO CONSTA"}</strong>
                         )}
                       </p>
                       
@@ -8830,23 +9109,17 @@ export default function PendingRequestsTab() {
                       
                       <p className="col-span-2 font-semibold text-slate-900 flex items-center gap-1.5 flex-wrap">
                         <span>Endereço Completo:</span>
-                        {!isFound ? (
+                        {!isFound || !clientInfo.endereco?.trim() ? (
                           <input
                             type="text"
                             value={customPrintEndereco}
                             onChange={(e) => handleUpdatePrintEndereco(e.target.value)}
-                            placeholder="DIGITE O ENDEREÇO COMPLETO"
+                            placeholder="DIGITE O ENDEREÇO COMPLETO (RUA, Nº, BAIRRO)"
                             className="font-bold text-black uppercase bg-amber-50/30 hover:bg-amber-100/50 focus:bg-white border-b border-gray-300 hover:border-indigo-400 focus:border-indigo-600 focus:outline-none px-1 rounded text-xs leading-none transition-colors flex-1 min-w-[300px] no-print-border font-sans"
                           />
                         ) : (
                           <strong className="text-black uppercase font-bold">
-                            {[
-                              customPrintEndereco || clientInfo.endereco?.trim(),
-                              clientInfo.complemento?.trim(),
-                              clientInfo.bairro ? `BAIRRO: ${clientInfo.bairro.trim()}` : "",
-                              customPrintCidade ? `${customPrintCidade.trim()} - ${clientInfo.uf?.trim() || "PB"}` : "",
-                              clientInfo.cep ? `CEP: ${clientInfo.cep.trim()}` : ""
-                            ].filter(Boolean).join(", ")}
+                            {fullAddressFormatted || "NÃO CONSTA"}
                           </strong>
                         )}
                       </p>
@@ -8878,21 +9151,20 @@ export default function PendingRequestsTab() {
                     {(() => {
                       const itemsToRender = printDocItems.length > 0 ? printDocItems : printableItems;
                       return itemsToRender.map((sub, index) => {
+                        const umStr = (sub.unidadeMedida || sub.um || "sku").toLowerCase().trim();
+                        const isUnd = umStr === "und" || umStr === "un" || umStr === "unidade" || umStr === "unidades";
                         const isSwap = !!sub.produtoAhEnviar || !!sub.produtoARecolher;
-                        const entregarInfo = isSwap ? parseProductString(sub.produtoAhEnviar, sub.quantidade) : null;
-                        const recolherInfo = isSwap ? parseProductString(sub.produtoARecolher, sub.quantidade) : null;
+                        const itemQty = Number(sub.quantidade) || 1;
+                        const entregarInfo = isSwap ? parseProductString(sub.produtoAhEnviar, itemQty, isUnd ? "und" : "sku") : null;
+                        const recolherInfo = isSwap ? parseProductString(sub.produtoARecolher, itemQty, isUnd ? "und" : "sku") : null;
                         
                         const itemCode = entregarInfo ? entregarInfo.code : (sub.item || sub.itemCode || "SKU_GENERIC");
                         const itemDesc = entregarInfo ? entregarInfo.name : (sub.descricao || sub.productDesc || "PRODUTO SSTR");
-                        const itemQty = Number(sub.quantidade) || 1;
 
                         const cleanCode = String(itemCode).replace(/^#/, "").trim().replace(/^0+/, "");
                         const numericCode = String(itemCode).replace(/[^0-9]/g, "");
                         const dbProduct = PRODUCT_DATABASE.find(p => p.codigo === itemCode || p.codigo === cleanCode || (numericCode && (p.codigo === numericCode || p.codigo.replace(/^0+/, "") === numericCode)));
                         const embalagem = dbProduct?.fator && dbProduct.fator > 0 ? dbProduct.fator : (sub.fatorEmbalagem || 12);
-
-                        const umStr = (sub.unidadeMedida || sub.um || "sku").toLowerCase().trim();
-                        const isUnd = umStr === "und" || umStr === "un" || umStr === "unidade" || umStr === "unidades";
 
                         // Determine official box price
                         let officialBoxPrice = dbProduct?.valor || 0;
@@ -8924,49 +9196,57 @@ export default function PendingRequestsTab() {
                                 {isSwap && <span className="font-bold text-amber-600 text-[10px] block font-sans">🔄 SKU COMPENSADO DE INVERSÃO</span>}
                               </td>
                               <td className="p-2.5 border-r border-gray-300 text-center font-bold font-mono">
-                                <div className="flex items-center justify-center gap-1.5">
+                                <div className="no-print flex items-center justify-center gap-1.5">
                                   <input
                                     type="number"
                                     min="1"
                                     value={itemQty}
                                     onChange={(e) => handleUpdatePrintDocItem(index, "quantidade", Number(e.target.value))}
-                                    className="w-16 text-center border border-gray-300 rounded font-mono font-bold bg-amber-50/50 hover:bg-amber-100 focus:bg-white text-xs py-0.5 no-print-border"
+                                    className="w-16 text-center border border-gray-300 rounded font-mono font-bold bg-amber-50/50 hover:bg-amber-100 focus:bg-white text-xs py-0.5"
                                   />
                                   <select
                                     value={isUnd ? "und" : "cx"}
                                     onChange={(e) => handleUpdatePrintDocItem(index, "unidadeMedida", e.target.value)}
-                                    className="border border-gray-300 rounded font-mono font-bold text-xs py-0.5 px-1 bg-amber-50/50 hover:bg-amber-100 focus:bg-white text-slate-800 no-print-border cursor-pointer"
+                                    className="border border-gray-300 rounded font-mono font-bold text-xs py-0.5 px-1 bg-amber-50/50 hover:bg-amber-100 focus:bg-white text-slate-800 cursor-pointer"
                                   >
                                     <option value="cx">SKU</option>
                                     <option value="und">UN</option>
                                   </select>
                                 </div>
+                                <span className="print-only font-mono font-bold text-center">
+                                  {itemQty} {isUnd ? "UND" : "SKU"}
+                                </span>
                               </td>
                               <td className="p-2.5 border-r border-gray-300 text-center font-mono font-bold text-indigo-950">
                                 {(Number(sub.hectolitros) || 0).toFixed(2)} HL
                               </td>
                               {isVale && (
                                 <td className="p-2.5 text-right font-mono">
-                                  <input
-                                    type="number"
-                                    step="0.01"
-                                    value={Number(displayUnitPrice.toFixed(2))}
-                                    onChange={(e) => handleUpdatePrintDocItem(index, "customUnitPrice", Number(e.target.value))}
-                                    className="w-20 text-right border border-gray-300 rounded font-mono text-xs py-0.5 px-1 bg-amber-50/50 hover:bg-amber-100 focus:bg-white no-print-border font-bold"
-                                  />
+                                  <div className="no-print">
+                                    <input
+                                      type="number"
+                                      step="0.01"
+                                      value={Number(displayUnitPrice.toFixed(2))}
+                                      onChange={(e) => handleUpdatePrintDocItem(index, "customUnitPrice", Number(e.target.value))}
+                                      className="w-20 text-right border border-gray-300 rounded font-mono text-xs py-0.5 px-1 bg-amber-50/50 hover:bg-amber-100 focus:bg-white font-bold"
+                                    />
+                                  </div>
+                                  <span className="print-only font-mono font-bold text-right">
+                                    {formatCurrency(displayUnitPrice)}
+                                  </span>
                                 </td>
                               )}
                               {isVale && <td className="p-2.5 text-right font-mono font-bold">{formatCurrency(itemTotalValue)}</td>}
                             </tr>
                             
                             {/* INVERSION SWAP EXPLICIT BLOCK */}
-                            {isSwap && recolherInfo && entregarInfo && (
+                            {isSwap && (
                               <tr className="bg-amber-50/45 border-b border-gray-300">
                                 <td colSpan={isVale ? 6 : 4} className="p-2 text-[10.5px] font-sans leading-relaxed pl-6">
                                   <div className="border-l-4 border-amber-500 pl-3.5 space-y-1">
                                     <p className="text-amber-700 font-bold uppercase text-[9px] tracking-wide">COMPROVAÇÃO DE INVERSÃO LOGÍSTICA:</p>
-                                    <p>⬅️ <strong className="text-slate-700">MERCADORIA RECUSADA / A RECOLHER:</strong> SKU: <strong className="font-mono text-black">#{recolherInfo.code}</strong> - {recolherInfo.name} <span className="font-mono font-bold text-black border-b border-dashed border-black pb-0.5 select-all">(Qtd: {recolherInfo.qty})</span></p>
-                                    <p>➡️ <strong className="text-slate-700">MERCADORIA CORRETA ENVIADA / A ENTREGAR (A NOTA ORIGINAL):</strong> SKU: <strong className="font-mono text-black">#{entregarInfo.code}</strong> - {entregarInfo.name} <span className="font-mono font-bold text-black border-b border-dashed border-black pb-0.5 select-all">(Qtd: {entregarInfo.qty})</span></p>
+                                    <p>⬅️ <strong className="text-slate-700">MERCADORIA RECUSADA / A RECOLHER:</strong> SKU: <strong className="font-mono text-black">#{recolherInfo ? recolherInfo.code : "INVERSÃO"}</strong> - {recolherInfo ? recolherInfo.name : "Produto a recolher"} <span className="font-mono font-bold text-black border-b border-dashed border-black pb-0.5 select-all">(Qtd: {itemQty} {isUnd ? "UND" : "SKU"})</span></p>
+                                    <p>➡️ <strong className="text-slate-700">MERCADORIA CORRETA ENVIADA / A ENTREGAR (A NOTA ORIGINAL):</strong> SKU: <strong className="font-mono text-black">#{entregarInfo ? entregarInfo.code : "INVERSÃO"}</strong> - {entregarInfo ? entregarInfo.name : "Produto a entregar"} <span className="font-mono font-bold text-black border-b border-dashed border-black pb-0.5 select-all">(Qtd: {itemQty} {isUnd ? "UND" : "SKU"})</span></p>
                                   </div>
                                 </td>
                               </tr>

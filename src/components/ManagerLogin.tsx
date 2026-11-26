@@ -120,27 +120,63 @@ export default function ManagerLogin({ onLoginSuccess, onCancel }: ManagerLoginP
         return;
       }
 
-      // 3. REMOTE FIRESTORE FALLBACK WITH STRICT TIMEOUT (1.5s max)
+      // 3. REMOTE FIRESTORE + SERVER MIRROR FALLBACK WITH STRICT TIMEOUT (1.8s max)
       // Only for completely unknown users (e.g. newly created on another device)
       try {
-        const fetchRemoteWithTimeout = async () => {
+        const normalizeMgrKey = (v: unknown) => String(v || "").trim().toLowerCase();
+
+        const fetchFromFirestore = async () => {
           const { doc, getDoc } = await import("firebase/firestore");
           const { firestoreDb } = await import("../utils/apiSync");
-          
+
+          // A. Check consolidated managers bundle first
+          try {
+            const bundleRef = doc(firestoreDb, "sstr_catalog_bundles", "managers");
+            const bundleSnap = await getDoc(bundleRef);
+            if (bundleSnap.exists()) {
+              const items = bundleSnap.data()?.items;
+              if (Array.isArray(items)) {
+                const found = items.find((m: any) => normalizeMgrKey(m?.username) === checkUser);
+                if (found) return found;
+              }
+            }
+          } catch {}
+
+          // B. Legacy single-doc fallback
           const docRef = doc(firestoreDb, "managers", checkUser);
           const docSnap = await getDoc(docRef);
-          
           if (docSnap.exists()) {
             return docSnap.data();
           }
           return null;
         };
 
-        const timeoutPromise = new Promise<null>((resolve) => 
-          setTimeout(() => resolve(null), 1500)
+        const fetchFromServerMirror = async () => {
+          const res = await fetch("/api/sync/snapshot");
+          if (!res.ok) return null;
+          const snap = await res.json();
+          const items = snap?.bundles?.managers?.data;
+          if (Array.isArray(items)) {
+            return items.find((m: any) => normalizeMgrKey(m?.username) === checkUser) || null;
+          }
+          return null;
+        };
+
+        const timeoutPromise = new Promise<null>((resolve) =>
+          setTimeout(() => resolve(null), 1800)
         );
 
-        const remoteData = await Promise.race([fetchRemoteWithTimeout(), timeoutPromise]);
+        let remoteData = await Promise.race([
+          fetchFromFirestore().catch(() => null),
+          timeoutPromise
+        ]);
+
+        if (!remoteData) {
+          remoteData = await Promise.race([
+            fetchFromServerMirror().catch(() => null),
+            timeoutPromise
+          ]);
+        }
 
         if (remoteData && remoteData.password === checkPass) {
           clearTimeout(watchdogTimer);
@@ -148,7 +184,7 @@ export default function ManagerLogin({ onLoginSuccess, onCancel }: ManagerLoginP
             const currentCached = JSON.parse(localStorage.getItem("sstr_registered_managers") || "[]");
             const updated = [...currentCached.filter((m: any) => normalizeUser(m.username) !== checkUser), remoteData];
             localStorage.setItem("sstr_registered_managers", JSON.stringify(updated));
-          } catch (e) {}
+          } catch {}
 
           setIsLoading(false);
           onLoginSuccess(remoteData.name || checkUser);

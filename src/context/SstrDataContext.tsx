@@ -1,27 +1,34 @@
-import React, { createContext, useContext, useState, useEffect, ReactNode, useCallback } from "react";
-import { PendingRequest, ExchangeRecord, ImportBatch, CrewMember, DEFAULT_LISTA_CREW, DEFAULT_REPRESENTATIVOS_SETOR, DEFAULT_MOTORISTAS_ROTAS } from "../types";
+import React, { createContext, useContext, useState, useEffect, ReactNode, useCallback, useRef } from "react";
+import {
+  PendingRequest,
+  ExchangeRecord,
+  ImportBatch,
+  CrewMember,
+  PdvInfo,
+  DEFAULT_LISTA_CREW,
+  DEFAULT_REPRESENTATIVOS_SETOR,
+  DEFAULT_MOTORISTAS_ROTAS
+} from "../types";
 import { ValeEntry } from "../components/ValesHistoryDashboard";
-import { 
-  firestoreDb, 
-  safeGetItem, 
-  safeSetItem, 
-  setFirestoreDoc, 
-  deleteFirestoreDoc, 
-  COLLECTION_MAP, 
+import {
+  safeGetItem,
+  safeSetItem,
+  setFirestoreDoc,
+  deleteFirestoreDoc,
   initializeSync,
   syncExchangeRecordsConsolidated,
-  syncArrayToFirestore
+  saveCatalogBundle
 } from "../utils/apiSync";
-import { onSnapshot, collection, getDocs, query, limit } from "firebase/firestore";
-import { extractImagesToIDB, restoreImagesFromCache } from "../utils/indexedDbCache";
+import { restoreImagesFromCache } from "../utils/indexedDbCache";
 import { getProductsDatabase, setProductsCache, ProductInfo } from "../data/products";
-import { 
-  HISTORICAL_RECORDS_JAN_JUL_2026, 
-  combineBaselineWithDynamic 
+import { normalizePdvInfo, clearPdvCache } from "../data/pdvData";
+import {
+  HISTORICAL_RECORDS_JAN_JUL_2026,
+  combineBaselineWithDynamic
 } from "../data/historicalRecordsJul2026";
-import { 
-  combineShortagesWithDynamic, 
-  combineValesWithDynamic 
+import {
+  combineShortagesWithDynamic,
+  combineValesWithDynamic
 } from "../data/historicalShortages2026";
 
 export interface SstrDataContextType {
@@ -35,14 +42,15 @@ export interface SstrDataContextType {
   motoristasList: Record<string, any>;
   vales: ValeEntry[];
   products: ProductInfo[];
+  customPdvs: PdvInfo[];
   shiftMode: "dia" | "noite";
   setShiftMode: (mode: "dia" | "noite") => void;
-  
+
   // Status flags
   isInitialLoading: boolean;
   isHeavyLoading: boolean;
 
-  // Granular mutation actions (Task 4)
+  // Granular mutation actions
   savePendingRequest: (req: PendingRequest) => Promise<void>;
   deletePendingRequest: (requestId: string) => Promise<void>;
   saveValeEntry: (vale: ValeEntry) => Promise<void>;
@@ -55,9 +63,16 @@ export interface SstrDataContextType {
   deleteRepsSetor: (key: string) => Promise<void>;
   saveMotoristaRota: (key: string, data: any) => Promise<void>;
   deleteMotoristaRota: (key: string) => Promise<void>;
+  saveCustomPdv: (pdv: PdvInfo, replaceOldCodigo?: string) => Promise<void>;
+  saveCustomPdvsBulk: (pdvs: PdvInfo[]) => Promise<number>;
+  deleteCustomPdv: (codigo: string) => Promise<void>;
   saveProductsList: (products: ProductInfo[]) => Promise<void>;
-  saveRecordsAndBatches: (newRecords: ExchangeRecord[], newBatches: ImportBatch[], mode?: "append" | "overwrite") => Promise<void>;
-  
+  saveRecordsAndBatches: (
+    newRecords: ExchangeRecord[],
+    newBatches: ImportBatch[],
+    mode?: "append" | "overwrite"
+  ) => Promise<void>;
+
   // Refetch helpers
   refreshData: () => void;
 }
@@ -89,9 +104,21 @@ export const SstrDataProvider: React.FC<{ children: ReactNode }> = ({ children }
   const [motoristasList, setMotoristasList] = useState<Record<string, any>>({});
   const [vales, setVales] = useState<ValeEntry[]>([]);
   const [products, setProducts] = useState<ProductInfo[]>([]);
+  const [customPdvs, setCustomPdvs] = useState<PdvInfo[]>([]);
   const [shiftMode, setShiftModeState] = useState<"dia" | "noite">(() => {
     return (safeGetItem("sstr_shift_mode") as "dia" | "noite") || "dia";
   });
+
+  // Always up-to-date refs to avoid React batching stale closures on rapid sequential writes
+  const pendingRequestsRef = useRef<PendingRequest[]>([]);
+  const valesRef = useRef<ValeEntry[]>([]);
+  const managersRef = useRef<any[]>([]);
+  const crewRef = useRef<CrewMember[]>([]);
+  const repsRef = useRef<Record<string, any>>({});
+  const motoristasRef = useRef<Record<string, any>>({});
+  const customPdvsRef = useRef<PdvInfo[]>([]);
+  const recordsRef = useRef<ExchangeRecord[]>([]);
+  const batchesRef = useRef<ImportBatch[]>([]);
 
   const setShiftMode = (mode: "dia" | "noite") => {
     setShiftModeState(mode);
@@ -101,7 +128,6 @@ export const SstrDataProvider: React.FC<{ children: ReactNode }> = ({ children }
   const [isInitialLoading, setIsInitialLoading] = useState(true);
   const [isHeavyLoading, setIsHeavyLoading] = useState(true);
 
-  // Helper to read JSON safely from storage
   const readLocal = useCallback((key: string, fallback: any) => {
     try {
       const val = safeGetItem(key);
@@ -111,133 +137,188 @@ export const SstrDataProvider: React.FC<{ children: ReactNode }> = ({ children }
         return JSON.parse(restored);
       }
       return JSON.parse(val);
-    } catch (e) {
+    } catch {
       return fallback;
     }
   }, []);
 
-  // Granular slice hydrators for zero-lock updates
-  const hydratePendingRequestsSlice = useCallback((data?: any[]) => {
-    const raw = data !== undefined ? data : readLocal("sstr_representative_pending_requests", []);
-    const unified = combineShortagesWithDynamic(raw);
-    setPendingRequests(unified);
-  }, [readLocal]);
+  const hydratePendingRequestsSlice = useCallback(
+    (data?: any[]) => {
+      const raw = data !== undefined ? data : readLocal("sstr_representative_pending_requests", []);
+      const unified = combineShortagesWithDynamic(Array.isArray(raw) ? raw : []);
+      pendingRequestsRef.current = unified;
+      setPendingRequests(unified);
+    },
+    [readLocal]
+  );
 
-  const hydrateRecordsSlice = useCallback((data?: any[]) => {
-    const raw = data !== undefined ? data : readLocal("sstr_cached_records_v1", []);
-    const unified = combineBaselineWithDynamic(raw);
-    setRecords(unified);
-  }, [readLocal]);
+  const hydrateRecordsSlice = useCallback(
+    (data?: any[]) => {
+      const raw = data !== undefined ? data : readLocal("sstr_cached_records_v1", []);
+      const unified = combineBaselineWithDynamic(Array.isArray(raw) ? raw : []);
+      recordsRef.current = unified;
+      setRecords(unified);
+    },
+    [readLocal]
+  );
 
-  const hydrateBatchesSlice = useCallback((data?: any[]) => {
-    const raw = data !== undefined ? data : readLocal("sstr_cached_batches_v1", []);
-    if (raw.length === 0) {
-      const defaultBatch: ImportBatch = {
-        id: "batch_default_hist",
-        timestamp: Date.now(),
-        fileName: "Base Promax 03.18.05 (Jan-Jul 2026 Congelada)",
-        recordCount: HISTORICAL_RECORDS_JAN_JUL_2026.length,
-        totalValue: HISTORICAL_RECORDS_JAN_JUL_2026.reduce((acc, r) => acc + (r.valorTotal || 0), 0)
-      };
-      setBatches([defaultBatch]);
-    } else {
-      setBatches(raw);
-    }
-  }, [readLocal]);
+  const hydrateBatchesSlice = useCallback(
+    (data?: any[]) => {
+      const raw = data !== undefined ? data : readLocal("sstr_cached_batches_v1", []);
+      if (!Array.isArray(raw) || raw.length === 0) {
+        const defaultBatch: ImportBatch = {
+          id: "batch_default_hist",
+          timestamp: Date.now(),
+          fileName: "Base Promax 03.18.05 (Jan-Jul 2026 Congelada)",
+          recordCount: HISTORICAL_RECORDS_JAN_JUL_2026.length,
+          totalValue: HISTORICAL_RECORDS_JAN_JUL_2026.reduce((acc, r) => acc + (r.valorTotal || 0), 0)
+        };
+        batchesRef.current = [defaultBatch];
+        setBatches([defaultBatch]);
+      } else {
+        batchesRef.current = raw;
+        setBatches(raw);
+      }
+    },
+    [readLocal]
+  );
 
-  const hydrateManagersSlice = useCallback((data?: any[]) => {
-    const raw = data !== undefined ? data : readLocal("sstr_registered_managers", DEFAULT_MANAGERS);
-    const mgrMap = new Map<string, any>();
-    DEFAULT_MANAGERS.forEach(m => {
-      const norm = normalizeManagerUsername(m.username);
-      if (norm) mgrMap.set(norm, { ...m, username: norm });
-    });
-    if (Array.isArray(raw)) {
-      raw.forEach(m => {
-        const norm = normalizeManagerUsername(m.username || m.id);
+  const hydrateManagersSlice = useCallback(
+    (data?: any[]) => {
+      const raw = data !== undefined ? data : readLocal("sstr_registered_managers", DEFAULT_MANAGERS);
+      const mgrMap = new Map<string, any>();
+      DEFAULT_MANAGERS.forEach(m => {
+        const norm = normalizeManagerUsername(m.username);
         if (norm) mgrMap.set(norm, { ...m, username: norm });
       });
-    }
-    setManagers(Array.from(mgrMap.values()));
-  }, [readLocal]);
-
-  const hydrateCrewSlice = useCallback((data?: any[]) => {
-    const raw = data !== undefined ? data : readLocal("sstr_lista_crew", DEFAULT_LISTA_CREW);
-    setCrewList(raw);
-  }, [readLocal]);
-
-  const hydrateRepsSlice = useCallback((data?: any) => {
-    const raw = data !== undefined ? data : readLocal("sstr_reps_setor", DEFAULT_REPRESENTATIVOS_SETOR);
-    const merged: Record<string, any> = { ...DEFAULT_REPRESENTATIVOS_SETOR, ...(raw || {}) };
-    Object.keys(DEFAULT_REPRESENTATIVOS_SETOR).forEach(k => {
-      if (!merged[k] || !merged[k].cpf || merged[k].nome !== DEFAULT_REPRESENTATIVOS_SETOR[k].nome) {
-        merged[k] = { ...merged[k], ...DEFAULT_REPRESENTATIVOS_SETOR[k] };
+      if (Array.isArray(raw)) {
+        raw.forEach(m => {
+          const norm = normalizeManagerUsername(m.username || m.id);
+          if (norm) mgrMap.set(norm, { ...m, username: norm });
+        });
       }
-    });
-    setRepsList(merged);
-  }, [readLocal]);
+      const list = Array.from(mgrMap.values());
+      managersRef.current = list;
+      setManagers(list);
+    },
+    [readLocal]
+  );
 
-  const hydrateMotoristasSlice = useCallback((data?: any) => {
-    const raw = data !== undefined ? data : readLocal("sstr_motoristas_rotas", DEFAULT_MOTORISTAS_ROTAS);
-    setMotoristasList(raw);
-  }, [readLocal]);
+  const hydrateCrewSlice = useCallback(
+    (data?: any[]) => {
+      const raw = data !== undefined ? data : readLocal("sstr_lista_crew", DEFAULT_LISTA_CREW);
+      const list = Array.isArray(raw) && raw.length > 0 ? raw : DEFAULT_LISTA_CREW;
+      crewRef.current = list;
+      setCrewList(list);
+    },
+    [readLocal]
+  );
 
-  const hydrateValesSlice = useCallback((data?: any[]) => {
-    const raw = data !== undefined ? data : readLocal("sstr_vales_historico_reg", []);
-    const unified = combineValesWithDynamic(raw);
-    setVales(unified);
-  }, [readLocal]);
+  const hydrateRepsSlice = useCallback(
+    (data?: any) => {
+      const raw = data !== undefined ? data : readLocal("sstr_reps_setor", DEFAULT_REPRESENTATIVOS_SETOR);
+      const merged: Record<string, any> = { ...DEFAULT_REPRESENTATIVOS_SETOR, ...(raw || {}) };
+      Object.keys(DEFAULT_REPRESENTATIVOS_SETOR).forEach(k => {
+        if (!merged[k] || !merged[k].cpf || merged[k].nome !== DEFAULT_REPRESENTATIVOS_SETOR[k].nome) {
+          merged[k] = { ...merged[k], ...DEFAULT_REPRESENTATIVOS_SETOR[k] };
+        }
+      });
+      repsRef.current = merged;
+      setRepsList(merged);
+    },
+    [readLocal]
+  );
 
-  const hydrateProductsSlice = useCallback((data?: any[]) => {
-    const raw = data !== undefined ? data : readLocal("sstr_products_database", getProductsDatabase());
-    setProducts(raw);
-  }, [readLocal]);
+  const hydrateMotoristasSlice = useCallback(
+    (data?: any) => {
+      const raw = data !== undefined ? data : readLocal("sstr_motoristas_rotas", DEFAULT_MOTORISTAS_ROTAS);
+      const obj = raw && typeof raw === "object" ? raw : DEFAULT_MOTORISTAS_ROTAS;
+      motoristasRef.current = obj;
+      setMotoristasList(obj);
+    },
+    [readLocal]
+  );
 
-  const hydrateSliceByKey = useCallback((key: string, data?: any) => {
-    switch (key) {
-      case "sstr_representative_pending_requests":
-        hydratePendingRequestsSlice(data);
-        break;
-      case "sstr_cached_records_v1":
-        hydrateRecordsSlice(data);
-        break;
-      case "sstr_cached_batches_v1":
-        hydrateBatchesSlice(data);
-        break;
-      case "sstr_registered_managers":
-        hydrateManagersSlice(data);
-        break;
-      case "sstr_lista_crew":
-        hydrateCrewSlice(data);
-        break;
-      case "sstr_reps_setor":
-        hydrateRepsSlice(data);
-        break;
-      case "sstr_motoristas_rotas":
-        hydrateMotoristasSlice(data);
-        break;
-      case "sstr_vales_historico_reg":
-        hydrateValesSlice(data);
-        break;
-      case "sstr_products_database":
-        hydrateProductsSlice(data);
-        break;
-      default:
-        break;
-    }
-  }, [
-    hydratePendingRequestsSlice,
-    hydrateRecordsSlice,
-    hydrateBatchesSlice,
-    hydrateManagersSlice,
-    hydrateCrewSlice,
-    hydrateRepsSlice,
-    hydrateMotoristasSlice,
-    hydrateValesSlice,
-    hydrateProductsSlice
-  ]);
+  const hydrateValesSlice = useCallback(
+    (data?: any[]) => {
+      const raw = data !== undefined ? data : readLocal("sstr_vales_historico_reg", []);
+      const unified = combineValesWithDynamic(Array.isArray(raw) ? raw : []);
+      valesRef.current = unified;
+      setVales(unified);
+    },
+    [readLocal]
+  );
 
-  // Full initial hydration
+  const hydrateProductsSlice = useCallback(
+    (data?: any[]) => {
+      const raw = data !== undefined ? data : readLocal("sstr_products_database", getProductsDatabase());
+      setProducts(Array.isArray(raw) ? raw : getProductsDatabase());
+    },
+    [readLocal]
+  );
+
+  const hydrateCustomPdvsSlice = useCallback(
+    (data?: any[]) => {
+      const raw = data !== undefined ? data : readLocal("sstr_custom_pdvs_v1", []);
+      const list = Array.isArray(raw) ? raw.map(normalizePdvInfo) : [];
+      customPdvsRef.current = list;
+      setCustomPdvs(list);
+      clearPdvCache();
+    },
+    [readLocal]
+  );
+
+  const hydrateSliceByKey = useCallback(
+    (key: string, data?: any) => {
+      switch (key) {
+        case "sstr_representative_pending_requests":
+          hydratePendingRequestsSlice(data);
+          break;
+        case "sstr_cached_records_v1":
+          hydrateRecordsSlice(data);
+          break;
+        case "sstr_cached_batches_v1":
+          hydrateBatchesSlice(data);
+          break;
+        case "sstr_registered_managers":
+          hydrateManagersSlice(data);
+          break;
+        case "sstr_lista_crew":
+          hydrateCrewSlice(data);
+          break;
+        case "sstr_reps_setor":
+          hydrateRepsSlice(data);
+          break;
+        case "sstr_motoristas_rotas":
+          hydrateMotoristasSlice(data);
+          break;
+        case "sstr_vales_historico_reg":
+          hydrateValesSlice(data);
+          break;
+        case "sstr_products_database":
+          hydrateProductsSlice(data);
+          break;
+        case "sstr_custom_pdvs_v1":
+          hydrateCustomPdvsSlice(data);
+          break;
+        default:
+          break;
+      }
+    },
+    [
+      hydratePendingRequestsSlice,
+      hydrateRecordsSlice,
+      hydrateBatchesSlice,
+      hydrateManagersSlice,
+      hydrateCrewSlice,
+      hydrateRepsSlice,
+      hydrateMotoristasSlice,
+      hydrateValesSlice,
+      hydrateProductsSlice,
+      hydrateCustomPdvsSlice
+    ]
+  );
+
   const hydrateFromLocalStorage = useCallback(() => {
     hydratePendingRequestsSlice();
     hydrateRecordsSlice();
@@ -248,6 +329,7 @@ export const SstrDataProvider: React.FC<{ children: ReactNode }> = ({ children }
     hydrateMotoristasSlice();
     hydrateValesSlice();
     hydrateProductsSlice();
+    hydrateCustomPdvsSlice();
   }, [
     hydratePendingRequestsSlice,
     hydrateRecordsSlice,
@@ -257,14 +339,13 @@ export const SstrDataProvider: React.FC<{ children: ReactNode }> = ({ children }
     hydrateRepsSlice,
     hydrateMotoristasSlice,
     hydrateValesSlice,
-    hydrateProductsSlice
+    hydrateProductsSlice,
+    hydrateCustomPdvsSlice
   ]);
 
   useEffect(() => {
-    // Initial local hydration
     hydrateFromLocalStorage();
 
-    // Listen for targeted sub-millisecond in-memory collection updates (Task optimization)
     const handleCollectionUpdate = (e: Event) => {
       const detail = (e as CustomEvent)?.detail;
       if (detail && detail.key) {
@@ -272,7 +353,6 @@ export const SstrDataProvider: React.FC<{ children: ReactNode }> = ({ children }
       }
     };
 
-    // Cross-tab storage fallback: only hydrate the specific changed key
     const handleStorageEvent = (e: StorageEvent) => {
       if (e.key) {
         hydrateSliceByKey(e.key);
@@ -284,22 +364,15 @@ export const SstrDataProvider: React.FC<{ children: ReactNode }> = ({ children }
     window.addEventListener("sstr_collection_updated", handleCollectionUpdate);
     window.addEventListener("storage", handleStorageEvent);
 
-    // Start background Firestore sync promises
     const { fastSyncPromise, heavySyncPromise } = initializeSync();
 
-    fastSyncPromise.then(() => {
-      setIsInitialLoading(false);
-    }).catch(err => {
-      console.warn("[CONTEXT] Fast sync fallback:", err);
-      setIsInitialLoading(false);
-    });
+    fastSyncPromise
+      .then(() => setIsInitialLoading(false))
+      .catch(() => setIsInitialLoading(false));
 
-    heavySyncPromise.then(() => {
-      setIsHeavyLoading(false);
-    }).catch(err => {
-      console.warn("[CONTEXT] Heavy sync fallback:", err);
-      setIsHeavyLoading(false);
-    });
+    heavySyncPromise
+      .then(() => setIsHeavyLoading(false))
+      .catch(() => setIsHeavyLoading(false));
 
     return () => {
       window.removeEventListener("sstr_collection_updated", handleCollectionUpdate);
@@ -307,174 +380,174 @@ export const SstrDataProvider: React.FC<{ children: ReactNode }> = ({ children }
     };
   }, [hydrateFromLocalStorage, hydrateSliceByKey]);
 
-  // Granular Actions (Task 4)
+  // =========================================================================
+  // DURABLE GRANULAR MUTATIONS (OUTBOX + SERVER MIRROR + FIRESTORE)
+  // =========================================================================
   const savePendingRequest = async (req: PendingRequest) => {
-    setPendingRequests(prev => {
-      const idx = prev.findIndex(r => r.id === req.id);
-      let updated: PendingRequest[];
-      if (idx >= 0) {
-        updated = [...prev];
-        updated[idx] = req;
-      } else {
-        updated = [req, ...prev];
-      }
-      safeSetItem("sstr_representative_pending_requests", JSON.stringify(updated));
-      return updated;
-    });
+    const prev = pendingRequestsRef.current;
+    const idx = prev.findIndex(r => r.id === req.id);
+    const updated = idx >= 0 ? prev.map((r, i) => (i === idx ? req : r)) : [req, ...prev];
+    pendingRequestsRef.current = updated;
+    setPendingRequests(updated);
+    safeSetItem("sstr_representative_pending_requests", JSON.stringify(updated));
     await setFirestoreDoc("pendingRequests", req.id, req);
   };
 
   const deletePendingRequest = async (requestId: string) => {
-    setPendingRequests(prev => {
-      const updated = prev.filter(r => r.id !== requestId);
-      safeSetItem("sstr_representative_pending_requests", JSON.stringify(updated));
-      return updated;
-    });
+    const updated = pendingRequestsRef.current.filter(r => r.id !== requestId);
+    pendingRequestsRef.current = updated;
+    setPendingRequests(updated);
+    safeSetItem("sstr_representative_pending_requests", JSON.stringify(updated));
     await deleteFirestoreDoc("pendingRequests", requestId);
   };
 
   const saveValeEntry = async (vale: ValeEntry) => {
-    setVales(prev => {
-      const idx = prev.findIndex(v => v.id === vale.id);
-      let updated: ValeEntry[];
-      if (idx >= 0) {
-        updated = [...prev];
-        updated[idx] = vale;
-      } else {
-        updated = [vale, ...prev];
-      }
-      safeSetItem("sstr_vales_historico_reg", JSON.stringify(updated));
-      return updated;
-    });
+    const prev = valesRef.current;
+    const idx = prev.findIndex(v => v.id === vale.id);
+    const updated = idx >= 0 ? prev.map((v, i) => (i === idx ? vale : v)) : [vale, ...prev];
+    valesRef.current = updated;
+    setVales(updated);
+    safeSetItem("sstr_vales_historico_reg", JSON.stringify(updated));
     await setFirestoreDoc("vales", vale.id, vale);
   };
 
   const deleteValeEntry = async (valeId: string) => {
-    setVales(prev => {
-      const updated = prev.filter(v => v.id !== valeId);
-      safeSetItem("sstr_vales_historico_reg", JSON.stringify(updated));
-      return updated;
-    });
+    const updated = valesRef.current.filter(v => v.id !== valeId);
+    valesRef.current = updated;
+    setVales(updated);
+    safeSetItem("sstr_vales_historico_reg", JSON.stringify(updated));
     await deleteFirestoreDoc("vales", valeId);
   };
 
   const saveManager = async (manager: any) => {
-    const rawUser = manager.username || manager.id;
-    const key = normalizeManagerUsername(rawUser);
+    const key = normalizeManagerUsername(manager.username || manager.id);
     const normalizedManager = { ...manager, username: key };
-    setManagers(prev => {
-      const updated = [...prev.filter(m => normalizeManagerUsername(m.username || m.id) !== key), normalizedManager];
-      safeSetItem("sstr_registered_managers", JSON.stringify(updated));
-      return updated;
-    });
-    await setFirestoreDoc("managers", key, normalizedManager);
+    const updated = [
+      ...managersRef.current.filter(m => normalizeManagerUsername(m.username || m.id) !== key),
+      normalizedManager
+    ];
+    managersRef.current = updated;
+    setManagers(updated);
+    await saveCatalogBundle("managers", updated);
   };
 
   const deleteManager = async (username: string) => {
     const key = normalizeManagerUsername(username);
-    setManagers(prev => {
-      const updated = prev.filter(m => normalizeManagerUsername(m.username || m.id) !== key);
-      safeSetItem("sstr_registered_managers", JSON.stringify(updated));
-      return updated;
-    });
-    await deleteFirestoreDoc("managers", key);
+    const updated = managersRef.current.filter(m => normalizeManagerUsername(m.username || m.id) !== key);
+    managersRef.current = updated;
+    setManagers(updated);
+    await saveCatalogBundle("managers", updated);
   };
 
   const saveCrewMember = async (crew: CrewMember) => {
     const key = crew.cpf || (crew as any).id || crew.nome;
-    setCrewList(prev => {
-      const updated = [...prev.filter(c => (c.cpf || (c as any).id || c.nome) !== key), crew];
-      safeSetItem("sstr_lista_crew", JSON.stringify(updated));
-      return updated;
-    });
-    await setFirestoreDoc("crewList", key, crew);
+    const updated = [...crewRef.current.filter(c => (c.cpf || (c as any).id || c.nome) !== key), crew];
+    crewRef.current = updated;
+    setCrewList(updated);
+    await saveCatalogBundle("crewList", updated);
   };
 
   const deleteCrewMember = async (id: string) => {
-    setCrewList(prev => {
-      const updated = prev.filter(c => (c.cpf || (c as any).id || c.nome) !== id);
-      safeSetItem("sstr_lista_crew", JSON.stringify(updated));
-      return updated;
-    });
-    await deleteFirestoreDoc("crewList", id);
+    const updated = crewRef.current.filter(c => (c.cpf || (c as any).id || c.nome) !== id);
+    crewRef.current = updated;
+    setCrewList(updated);
+    await saveCatalogBundle("crewList", updated);
   };
 
   const saveRepsSetor = async (key: string, data: any) => {
-    setRepsList(prev => {
-      const updated = { ...prev, [key]: data };
-      safeSetItem("sstr_reps_setor", JSON.stringify(updated));
-      return updated;
-    });
-    await setFirestoreDoc("repsSetor", key, data);
+    const updated = { ...repsRef.current, [key]: data };
+    repsRef.current = updated;
+    setRepsList(updated);
+    await saveCatalogBundle("repsSetor", updated);
   };
 
   const deleteRepsSetor = async (key: string) => {
-    setRepsList(prev => {
-      const updated = { ...prev };
-      delete updated[key];
-      safeSetItem("sstr_reps_setor", JSON.stringify(updated));
-      return updated;
-    });
-    await deleteFirestoreDoc("repsSetor", key);
+    const updated = { ...repsRef.current };
+    delete updated[key];
+    repsRef.current = updated;
+    setRepsList(updated);
+    await saveCatalogBundle("repsSetor", updated);
   };
 
   const saveMotoristaRota = async (key: string, data: any) => {
-    setMotoristasList(prev => {
-      const updated = { ...prev, [key]: data };
-      safeSetItem("sstr_motoristas_rotas", JSON.stringify(updated));
-      return updated;
-    });
-    await setFirestoreDoc("motoristasRotas", key, data);
+    const updated = { ...motoristasRef.current, [key]: data };
+    motoristasRef.current = updated;
+    setMotoristasList(updated);
+    await saveCatalogBundle("motoristasRotas", updated);
   };
 
   const deleteMotoristaRota = async (key: string) => {
-    setMotoristasList(prev => {
-      const updated = { ...prev };
-      delete updated[key];
-      safeSetItem("sstr_motoristas_rotas", JSON.stringify(updated));
-      return updated;
+    const updated = { ...motoristasRef.current };
+    delete updated[key];
+    motoristasRef.current = updated;
+    setMotoristasList(updated);
+    await saveCatalogBundle("motoristasRotas", updated);
+  };
+
+  const saveCustomPdv = async (pdv: PdvInfo, replaceOldCodigo?: string) => {
+    const normalized = normalizePdvInfo(pdv);
+    const filtered = customPdvsRef.current.filter(p => {
+      const code = String(p.codigo || "").trim();
+      return code !== normalized.codigo && (!replaceOldCodigo || code !== replaceOldCodigo.trim());
     });
-    await deleteFirestoreDoc("motoristasRotas", key);
+    const updated = [...filtered, normalized];
+    customPdvsRef.current = updated;
+    setCustomPdvs(updated);
+    clearPdvCache();
+    await saveCatalogBundle("customPdvs", updated);
+  };
+
+  const saveCustomPdvsBulk = async (pdvs: PdvInfo[]): Promise<number> => {
+    const map = new Map<string, PdvInfo>();
+    customPdvsRef.current.forEach(p => {
+      if (p && p.codigo) map.set(String(p.codigo).trim(), normalizePdvInfo(p));
+    });
+    let count = 0;
+    pdvs.forEach(pdv => {
+      const normalized = normalizePdvInfo(pdv);
+      if (!normalized.codigo || !normalized.razaoSocial || !normalized.nomeFantasia || !normalized.municipio) return;
+      map.set(normalized.codigo, normalized);
+      count++;
+    });
+    const updated = Array.from(map.values());
+    customPdvsRef.current = updated;
+    setCustomPdvs(updated);
+    clearPdvCache();
+    await saveCatalogBundle("customPdvs", updated);
+    return count;
+  };
+
+  const deleteCustomPdv = async (codigo: string) => {
+    const cleanCode = String(codigo || "").trim();
+    const updated = customPdvsRef.current.filter(p => String(p.codigo || "").trim() !== cleanCode);
+    customPdvsRef.current = updated;
+    setCustomPdvs(updated);
+    clearPdvCache();
+    await saveCatalogBundle("customPdvs", updated);
   };
 
   const saveProductsList = async (newList: ProductInfo[]) => {
-    const prevList = products;
     setProductsCache(newList);
     setProducts(newList);
-    safeSetItem("sstr_products_database", JSON.stringify(newList));
-    // Save to Firestore in background using batched syncArrayToFirestore
-    try {
-      await syncArrayToFirestore("products", prevList, newList);
-    } catch (e) {
-      console.warn("[CONTEXT] Firestore product batch sync warning:", e);
-    }
+    await saveCatalogBundle("products", newList);
   };
 
-  const saveRecordsAndBatches = async (newRecords: ExchangeRecord[], newBatches: ImportBatch[], mode: "append" | "overwrite" = "append") => {
-    let finalRecs: ExchangeRecord[] = [];
-    let finalBatches: ImportBatch[] = [];
+  const saveRecordsAndBatches = async (
+    newRecords: ExchangeRecord[],
+    newBatches: ImportBatch[],
+    mode: "append" | "overwrite" = "append"
+  ) => {
+    const finalRecs = mode === "overwrite" ? newRecords : [...recordsRef.current, ...newRecords];
+    const finalBatches = mode === "overwrite" ? newBatches : [...batchesRef.current, ...newBatches];
 
-    if (mode === "overwrite") {
-      finalRecs = newRecords;
-      finalBatches = newBatches;
-    } else {
-      finalRecs = [...records, ...newRecords];
-      finalBatches = [...batches, ...newBatches];
-    }
-
+    recordsRef.current = finalRecs;
+    batchesRef.current = finalBatches;
     setRecords(finalRecs);
     setBatches(finalBatches);
 
     safeSetItem("sstr_cached_records_v1", JSON.stringify(finalRecs));
-    safeSetItem("sstr_cached_batches_v1", JSON.stringify(finalBatches));
-
-    // Replicate imported records and batches to Firestore for instant multi-device replication
-    try {
-      await syncExchangeRecordsConsolidated(finalRecs);
-      await syncArrayToFirestore("batches", mode === "overwrite" ? [] : batches, finalBatches);
-    } catch (err) {
-      console.warn("[CONTEXT-SAVE] Firestore sync queued for offline retry:", err);
-    }
+    await saveCatalogBundle("batches", finalBatches);
+    await syncExchangeRecordsConsolidated(finalRecs);
   };
 
   const refreshData = () => {
@@ -493,6 +566,7 @@ export const SstrDataProvider: React.FC<{ children: ReactNode }> = ({ children }
         motoristasList,
         vales,
         products,
+        customPdvs,
         shiftMode,
         setShiftMode,
         isInitialLoading,
@@ -509,6 +583,9 @@ export const SstrDataProvider: React.FC<{ children: ReactNode }> = ({ children }
         deleteRepsSetor,
         saveMotoristaRota,
         deleteMotoristaRota,
+        saveCustomPdv,
+        saveCustomPdvsBulk,
+        deleteCustomPdv,
         saveProductsList,
         saveRecordsAndBatches,
         refreshData

@@ -1,10 +1,17 @@
-function safeSaveProducts(key: string, value: string) {
+function safeSaveProducts(key: string, value: string, skipRemoteSync: boolean = true) {
   try {
     if (typeof localStorage !== "undefined") {
+      if (skipRemoteSync && typeof window !== "undefined") {
+        (window as any).__sstrSkipSyncKey = key;
+      }
       localStorage.setItem(key, value);
     }
   } catch (e) {
     // Ignore storage errors in isolated context
+  } finally {
+    if (typeof window !== "undefined" && (window as any).__sstrSkipSyncKey === key) {
+      delete (window as any).__sstrSkipSyncKey;
+    }
   }
 }
 
@@ -469,13 +476,21 @@ export const clearProductsCache = () => {
 export const setProductsCache = (newList: ProductInfo[]) => {
   cachedProducts = newList;
   if (typeof window !== "undefined") {
-    safeSaveProducts("sstr_products_database", JSON.stringify(newList));
+    safeSaveProducts("sstr_products_database", JSON.stringify(newList), true);
   }
 };
 
 if (typeof window !== "undefined") {
-  window.addEventListener("storage", () => {
-    cachedProducts = null;
+  window.addEventListener("storage", (e: StorageEvent) => {
+    if (!e.key || e.key === "sstr_products_database") {
+      cachedProducts = null;
+    }
+  });
+  window.addEventListener("sstr_collection_updated", (e: Event) => {
+    const detail = (e as CustomEvent)?.detail;
+    if (!detail || detail.key === "sstr_products_database") {
+      cachedProducts = null;
+    }
   });
 }
 

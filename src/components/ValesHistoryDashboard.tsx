@@ -25,7 +25,8 @@ import {
   ArrowRight,
   Filter,
   Award,
-  Plus
+  Plus,
+  UserPlus
 } from "lucide-react";
 import { exportValesPacotePrejuizoExcel } from "../utils/excelExport";
 import { useSstrData } from "../context/SstrDataContext";
@@ -94,6 +95,7 @@ interface ValesHistoryDashboardProps {
     quantidadeColaboradores?: number;
   }) => void;
   openAvulsoTrigger?: number;
+  onNavigateToCadastroColaborador?: () => void;
 }
 
 const MONTH_NAMES = [
@@ -201,7 +203,8 @@ export default function ValesHistoryDashboard({
   onUpdateValeStatus, 
   onInspectRequest, 
   onCreateAvulsoVale,
-  openAvulsoTrigger
+  openAvulsoTrigger,
+  onNavigateToCadastroColaborador
 }: ValesHistoryDashboardProps) {
   // Navigation: "acumulado" (guia principal) vs "mensal" (guia mês a mês)
   const [activeTabMode, setActiveTabMode] = useState<"acumulado" | "mensal">("acumulado");
@@ -281,7 +284,8 @@ export default function ValesHistoryDashboard({
   };
 
   // Recalculate Vales State
-  const { saveValeEntry, deleteValeEntry, records: promaxRecords, pendingRequests, savePendingRequest, deletePendingRequest } = useSstrData();
+  const { saveValeEntry, deleteValeEntry, records: promaxRecords, pendingRequests, savePendingRequest, deletePendingRequest, crewList: liveCrewList } = useSstrData();
+  const activeCrewOptions = useMemo(() => (liveCrewList && liveCrewList.length > 0 ? liveCrewList : DEFAULT_LISTA_CREW), [liveCrewList]);
   const [isRecalculating, setIsRecalculating] = useState(false);
   const [recalculateModalOpen, setRecalculateModalOpen] = useState(false);
   const [recalculateSummary, setRecalculateSummary] = useState<{
@@ -1797,7 +1801,7 @@ export default function ValesHistoryDashboard({
 
                       <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-center pt-1">
                         {/* Quick Select from Crew database */}
-                        <div className="sm:col-span-4">
+                        <div className="sm:col-span-4 flex items-center gap-1.5">
                           <select
                             value=""
                             onChange={(e) => {
@@ -1809,16 +1813,26 @@ export default function ValesHistoryDashboard({
                           >
                             <option value="">🔍 Buscar na Equipe Pau Brasil...</option>
                             <optgroup label="🚚 Motoristas de Distribuição">
-                              {DEFAULT_LISTA_CREW.filter(c => c.cargo.includes("MOTORISTA")).map((m, mIdx) => (
+                              {activeCrewOptions.filter(c => c.cargo.toUpperCase().includes("MOTORISTA")).map((m, mIdx) => (
                                 <option key={`em_drv_${m.cpf || m.nome}_${mIdx}`} value={m.nome}>{m.nome} ({m.cargo})</option>
                               ))}
                             </optgroup>
                             <optgroup label="👥 Ajudantes de Distribuição">
-                              {DEFAULT_LISTA_CREW.filter(c => c.cargo.includes("AJUDANTE")).map((a, aIdx) => (
+                              {activeCrewOptions.filter(c => c.cargo.toUpperCase().includes("AJUDANTE") || c.cargo.toUpperCase().includes("AUXILIAR")).map((a, aIdx) => (
                                 <option key={`em_aj_${a.cpf || a.nome}_${aIdx}`} value={a.nome}>{a.nome} ({a.cargo})</option>
                               ))}
                             </optgroup>
                           </select>
+                          {onNavigateToCadastroColaborador && (
+                            <button
+                              type="button"
+                              onClick={onNavigateToCadastroColaborador}
+                              title="Colaborador não cadastrado? Ir para Cadastro de Colaboradores"
+                              className="h-11 px-2.5 bg-indigo-950/70 hover:bg-indigo-600 border-2 border-indigo-800/80 hover:border-indigo-400 text-indigo-300 hover:text-white rounded-xl flex items-center justify-center shrink-0 transition-all cursor-pointer shadow-sm"
+                            >
+                              <UserPlus className="w-4 h-4" />
+                            </button>
+                          )}
                         </div>
 
                         {/* Name input */}
@@ -1843,6 +1857,19 @@ export default function ValesHistoryDashboard({
                           />
                         </div>
                       </div>
+                      {onNavigateToCadastroColaborador && member.name.trim() && !isDriverX(member.name) && member.name.trim().toUpperCase() !== "NÃO POSSUI" && !activeCrewOptions.some(c => c.nome.trim().toUpperCase() === member.name.trim().toUpperCase()) && (
+                        <div className="mt-2 flex items-center justify-between gap-2 bg-amber-950/40 border border-amber-700/50 rounded-xl px-3 py-1.5 text-[11px]">
+                          <span className="text-amber-300 font-semibold">⚠️ Colaborador não encontrado na base oficial.</span>
+                          <button
+                            type="button"
+                            onClick={onNavigateToCadastroColaborador}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg font-mono font-bold text-[10px] cursor-pointer transition-all shrink-0"
+                          >
+                            <UserPlus className="w-3.5 h-3.5" />
+                            <span>Cadastrar Colaborador</span>
+                          </button>
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -2229,7 +2256,7 @@ export default function ValesHistoryDashboard({
                         </div>
 
                         <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
-                          <div className="sm:col-span-5">
+                          <div className="sm:col-span-5 flex items-center gap-1.5">
                             <select
                               value=""
                               onChange={(e) => {
@@ -2241,16 +2268,26 @@ export default function ValesHistoryDashboard({
                             >
                               <option value="">-- Selecionar da Equipe Pau Brasil --</option>
                               <optgroup label="🚚 Motoristas de Distribuição">
-                                {DEFAULT_LISTA_CREW.filter(c => c.cargo.includes("MOTORISTA")).map((m, mIdx) => (
+                                {activeCrewOptions.filter(c => c.cargo.toUpperCase().includes("MOTORISTA")).map((m, mIdx) => (
                                   <option key={`av_m_${m.cpf || m.nome}_${mIdx}`} value={m.nome}>{m.nome}</option>
                                 ))}
                               </optgroup>
                               <optgroup label="👥 Ajudantes de Distribuição">
-                                {DEFAULT_LISTA_CREW.filter(c => c.cargo.includes("AJUDANTE")).map((a, aIdx) => (
+                                {activeCrewOptions.filter(c => c.cargo.toUpperCase().includes("AJUDANTE") || c.cargo.toUpperCase().includes("AUXILIAR")).map((a, aIdx) => (
                                   <option key={`av_a_${a.cpf || a.nome}_${aIdx}`} value={a.nome}>{a.nome}</option>
                                 ))}
                               </optgroup>
                             </select>
+                            {onNavigateToCadastroColaborador && (
+                              <button
+                                type="button"
+                                onClick={onNavigateToCadastroColaborador}
+                                title="Colaborador não cadastrado? Ir para Cadastro de Colaboradores"
+                                className="p-1.5 bg-indigo-950/70 hover:bg-indigo-600 border border-indigo-800/80 text-indigo-300 hover:text-white rounded-lg shrink-0 transition-all cursor-pointer"
+                              >
+                                <UserPlus className="w-3.5 h-3.5" />
+                              </button>
+                            )}
                           </div>
 
                           <div className="sm:col-span-4">
@@ -2273,6 +2310,19 @@ export default function ValesHistoryDashboard({
                             />
                           </div>
                         </div>
+                        {onNavigateToCadastroColaborador && member.name.trim() && !isDriverX(member.name) && member.name.trim().toUpperCase() !== "NÃO POSSUI" && !activeCrewOptions.some(c => c.nome.trim().toUpperCase() === member.name.trim().toUpperCase()) && (
+                          <div className="mt-1.5 flex items-center justify-between gap-2 bg-amber-950/40 border border-amber-700/50 rounded-lg px-2.5 py-1 text-[10px]">
+                            <span className="text-amber-300 font-semibold">⚠️ Colaborador não encontrado na base.</span>
+                            <button
+                              type="button"
+                              onClick={onNavigateToCadastroColaborador}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded font-mono font-bold text-[9.5px] cursor-pointer transition-all shrink-0"
+                            >
+                              <UserPlus className="w-3 h-3" />
+                              <span>Cadastrar</span>
+                            </button>
+                          </div>
+                        )}
                       </div>
                     );
                   })}

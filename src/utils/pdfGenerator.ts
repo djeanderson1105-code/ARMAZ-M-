@@ -1,7 +1,7 @@
 import { jsPDF } from "jspdf";
 import { PendingRequest } from "../types";
 import { PRODUCT_DATABASE } from "../data/products";
-import { getPdvDatabase } from "../data/pdvData";
+import { getPdvDatabase, clearPdvCache } from "../data/pdvData";
 
 export const NETWORK_REGISTROS_PATH = "P:\\Guarabira\\2026\\04.LOGISTICA\\ARMAZÉM\\3.0 ACURACIDADE\\3.1 PACOTE PREJUIZO\\REGISTROS";
 
@@ -180,17 +180,27 @@ export async function exportRegistrationPdf(
   y += 52;
 
   // Client / PDV Details Box
+  clearPdvCache();
   const pdvDb = getPdvDatabase();
   const cleanNbStr = (nb || "").trim();
   const pdvMatch = pdvDb[cleanNbStr] || Object.values(pdvDb).find(p => parseInt(p.codigo, 10) === parseInt(cleanNbStr, 10));
-  const pdfRazao = (pdvMatch?.razaoSocial || (req as any).nomeCliente || `CLIENTE PDV #${nb}`).toUpperCase();
-  const pdfFantasia = (pdvMatch?.nomeFantasia || pdfRazao).toUpperCase();
-  const pdfMuni = pdvMatch ? `${pdvMatch.municipio} - ${pdvMatch.uf}` : "GUARABIRA - PB";
-  const pdfDoc = pdvMatch?.documento || "N/A";
+  const reqAny = req as any;
+  const pdfRazao = (pdvMatch?.razaoSocial || reqAny.nomeRecibo || reqAny.nomeCliente || `CLIENTE PDV #${nb}`).toUpperCase();
+  const pdfFantasia = (pdvMatch?.nomeFantasia || reqAny.nomeFantasiaRecibo || pdfRazao).toUpperCase();
+  const pdfMuni = pdvMatch
+    ? `${pdvMatch.municipio || reqAny.municipioRecibo || "GUARABIRA"} - ${pdvMatch.uf || "PB"}`
+    : `${reqAny.municipioRecibo || "GUARABIRA"} - PB`;
+  const pdfDoc = pdvMatch?.documento || reqAny.documentoRecibo || "N/A";
+  const pdfEndereco = [
+    pdvMatch?.endereco || reqAny.enderecoRecibo,
+    pdvMatch?.complemento,
+    pdvMatch?.bairro ? `BAIRRO: ${pdvMatch.bairro}` : "",
+    pdvMatch?.cep ? `CEP: ${pdvMatch.cep}` : ""
+  ].filter(Boolean).join(", ") || "Não informado";
 
   doc.setDrawColor(203, 213, 225);
   doc.setFillColor(241, 245, 249);
-  doc.roundedRect(12, y, pageWidth - 24, 26, 3, 3, "FD");
+  doc.roundedRect(12, y, pageWidth - 24, 32, 3, 3, "FD");
 
   doc.setTextColor(30, 41, 59);
   doc.setFont("helvetica", "bold");
@@ -201,10 +211,12 @@ export async function exportRegistrationPdf(
   doc.setFont("helvetica", "bold");
   doc.text(`Razão Social:`, 18, y + 13);
   doc.text(`Nome Fantasia:`, 18, y + 19);
+  doc.text(`Endereço:`, 18, y + 25);
 
   doc.setFont("helvetica", "normal");
-  doc.text(pdfRazao.slice(0, 52), 48, y + 13);
-  doc.text(pdfFantasia.slice(0, 52), 48, y + 19);
+  doc.text(pdfRazao.slice(0, 44), 46, y + 13);
+  doc.text(pdfFantasia.slice(0, 44), 46, y + 19);
+  doc.text(pdfEndereco.slice(0, 92), 46, y + 25);
 
   doc.setFont("helvetica", "bold");
   doc.text(`Documento (CNPJ/CPF):`, 125, y + 13);
@@ -214,7 +226,7 @@ export async function exportRegistrationPdf(
   doc.text(`${pdfDoc}`, 162, y + 13);
   doc.text(`${pdfMuni}`, 162, y + 19);
 
-  y += 30;
+  y += 36;
 
   // Description & Motive Box
   doc.setFillColor(241, 245, 249);
@@ -260,7 +272,9 @@ export async function exportRegistrationPdf(
       descricao: PRODUCT_DATABASE.find(p => p.codigo === req.item)?.descricao || "Produto Reposição",
       quantidade: req.quantidade || 1,
       unidadeMedida: req.unidadeMedida || "CX",
-      motivo: req.motivo || "Avaria"
+      motivo: req.motivo || "Avaria",
+      produtoAhEnviar: (req as any).produtoAhEnviar,
+      produtoARecolher: (req as any).produtoARecolher
     }
   ];
 
@@ -273,27 +287,62 @@ export async function exportRegistrationPdf(
     doc.setFillColor(bg, bg, bg);
     doc.rect(12, y, pageWidth - 24, 7, "F");
 
-    const code = it.item || it.itemCode || "SKU";
-    const desc = it.descricao || PRODUCT_DATABASE.find(p => p.codigo === code)?.descricao || "Produto";
-    const qty = String(it.quantidade || 1);
+    let code = it.item || it.itemCode || "SKU";
+    if ((code === "SKU" || code === "INVERSÃO") && it.produtoAhEnviar) {
+      const cMatch = it.produtoAhEnviar.match(/^#?(\d+)/);
+      if (cMatch) code = cMatch[1];
+    }
+
+    let desc = it.descricao || PRODUCT_DATABASE.find(p => p.codigo === code)?.descricao || "Produto";
+    if ((desc === "Produto" || desc.includes("INVERSÃO") || desc === "Produto Reposição") && it.produtoAhEnviar) {
+      const dMatch = it.produtoAhEnviar.replace(/^#?\d+\s*[-:]?\s*/, "").replace(/\(Qtd:[^)]+\)/i, "").trim();
+      if (dMatch) desc = dMatch;
+    }
+
+    let numQty = Number(it.quantidade) || 1;
+    if (it.produtoAhEnviar) {
+      const qMatch = it.produtoAhEnviar.match(/\(Qtd:\s*(\d+)/i);
+      if (qMatch && Number(it.quantidade) <= 1) {
+        const parsed = parseInt(qMatch[1], 10);
+        if (parsed > 0) numQty = parsed;
+      }
+    }
+    const qty = String(numQty);
     
     const isFaltaSkuCompleto = (it.motivo || req.motivo || "").toLowerCase().includes("completo") || (it.motivo || req.motivo || "").toLowerCase().includes("fechado");
-    const rawUm = String(it.unidadeMedida || "").toUpperCase().trim();
+    let rawUm = String(it.unidadeMedida || req.unidadeMedida || "").toUpperCase().trim();
+    if (!rawUm && it.produtoAhEnviar) {
+      const uMatch = it.produtoAhEnviar.match(/\(Qtd:\s*\d+\s*([a-zA-Z]+)\)/i);
+      if (uMatch) {
+        const u = uMatch[1].toUpperCase();
+        rawUm = (u === "UND" || u === "UN" || u === "UNIDADE") ? "UND" : "SKU";
+      }
+    }
     let um = "SKU";
     if (rawUm === "UND" || rawUm === "UN" || rawUm === "UNIDADE") {
       um = isFaltaSkuCompleto ? "SKU" : "UND";
     } else {
       um = "SKU";
     }
-    const motive = it.produtoAhEnviar ? `Enviar: ${it.produtoAhEnviar}` : (it.motivo || req.motivo || "-");
+    const motive = it.produtoAhEnviar ? `Inversão: ${it.produtoAhEnviar}` : (it.motivo || req.motivo || "-");
 
     doc.text(code, 16, y + 5);
     doc.text(desc.slice(0, 42), 42, y + 5);
     doc.text(qty, 125, y + 5);
     doc.text(um, 145, y + 5);
-    doc.text(motive.slice(0, 22), 168, y + 5);
+    doc.text(motive.slice(0, 24), 168, y + 5);
 
     y += 7;
+
+    // If this is an inversion swap with recolher, add an auxiliary line in the table
+    if (it.produtoARecolher) {
+      doc.setFontSize(7);
+      doc.setTextColor(180, 83, 9);
+      doc.text(`   [RECOLHER: ${it.produtoARecolher}]`, 16, y + 4);
+      doc.setTextColor(15, 23, 42);
+      doc.setFontSize(8);
+      y += 5;
+    }
   });
 
   y += 6;

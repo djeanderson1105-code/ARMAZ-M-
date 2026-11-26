@@ -60,20 +60,20 @@ export const getPdvDatabase = (): Record<string, PdvInfo> => {
       try {
         const customPdvs: PdvInfo[] = JSON.parse(customPdvsRaw);
         for (const pdv of customPdvs) {
-          if (pdv.codigo) {
-            const code = pdv.codigo.trim();
+          if (pdv && pdv.codigo) {
+            const code = String(pdv.codigo).trim();
             const existing = db[code];
             db[code] = {
               codigo: code,
               razaoSocial: (pdv.razaoSocial || existing?.razaoSocial || "").trim().toUpperCase(),
               nomeFantasia: (pdv.nomeFantasia || pdv.razaoSocial || existing?.nomeFantasia || "").trim().toUpperCase(),
               municipio: (pdv.municipio || existing?.municipio || "").trim().toUpperCase(),
-              documento: pdv.documento || existing?.documento || "",
-              endereco: (pdv.endereco || existing?.endereco || "").trim().toUpperCase(),
-              complemento: (pdv.complemento || existing?.complemento || "").trim().toUpperCase(),
-              bairro: (pdv.bairro || existing?.bairro || "").trim().toUpperCase(),
-              uf: (pdv.uf || existing?.uf || "").trim().toUpperCase(),
-              cep: pdv.cep || existing?.cep || ""
+              documento: (pdv.documento !== undefined ? pdv.documento : (existing?.documento || "")).trim(),
+              endereco: (pdv.endereco !== undefined ? pdv.endereco : (existing?.endereco || "")).trim().toUpperCase(),
+              complemento: (pdv.complemento !== undefined ? pdv.complemento : (existing?.complemento || "")).trim().toUpperCase(),
+              bairro: (pdv.bairro !== undefined ? pdv.bairro : (existing?.bairro || "")).trim().toUpperCase(),
+              uf: (pdv.uf !== undefined ? pdv.uf : (existing?.uf || "PB")).trim().toUpperCase() || "PB",
+              cep: (pdv.cep !== undefined ? pdv.cep : (existing?.cep || "")).trim()
             };
           }
         }
@@ -92,69 +92,101 @@ export const clearPdvCache = () => {
   memoizedPdvs = null;
 };
 
+// Auto-invalidate PDV cache on cross-tab storage or real-time Firestore/Server-Mirror sync
+if (typeof window !== "undefined") {
+  window.addEventListener("sstr_collection_updated", (e: Event) => {
+    const detail = (e as CustomEvent)?.detail;
+    if (!detail || detail.key === "sstr_custom_pdvs_v1") {
+      clearPdvCache();
+    }
+  });
+  window.addEventListener("storage", (e: StorageEvent) => {
+    if (!e.key || e.key === "sstr_custom_pdvs_v1") {
+      clearPdvCache();
+    }
+  });
+}
+
+export const normalizePdvInfo = (pdv: Partial<PdvInfo>): PdvInfo => ({
+  codigo: String(pdv.codigo || "").trim(),
+  documento: String(pdv.documento || "").trim(),
+  razaoSocial: String(pdv.razaoSocial || "").trim().toUpperCase(),
+  nomeFantasia: String(pdv.nomeFantasia || pdv.razaoSocial || "").trim().toUpperCase(),
+  endereco: String(pdv.endereco || "").trim().toUpperCase(),
+  complemento: String(pdv.complemento || "").trim().toUpperCase(),
+  bairro: String(pdv.bairro || "").trim().toUpperCase(),
+  municipio: String(pdv.municipio || "").trim().toUpperCase(),
+  uf: String(pdv.uf || "PB").trim().toUpperCase() || "PB",
+  cep: String(pdv.cep || "").trim()
+});
+
+export const getCustomPdvsList = (): PdvInfo[] => {
+  if (typeof window === "undefined") return [];
+  const raw = localStorage.getItem("sstr_custom_pdvs_v1");
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+};
+
 // Save a new custom PDV
-export const registerNewPdv = (pdv: PdvInfo): { success: boolean; error?: string } => {
-  if (!pdv.codigo.trim() || !pdv.razaoSocial.trim() || !pdv.nomeFantasia.trim() || !pdv.municipio.trim()) {
+export const registerNewPdv = (pdv: PdvInfo): { success: boolean; error?: string; normalized?: PdvInfo } => {
+  const normalized = normalizePdvInfo(pdv);
+  if (!normalized.codigo || !normalized.razaoSocial || !normalized.nomeFantasia || !normalized.municipio) {
     return { success: false, error: "Preencha todos os campos obrigatórios." };
   }
-  
+
   if (typeof window === "undefined") return { success: false, error: "Ambiente inválido" };
-  
-  const formattedCode = pdv.codigo.trim();
-  
-  let customList: PdvInfo[] = [];
-  const customPdvsRaw = localStorage.getItem("sstr_custom_pdvs_v1");
-  if (customPdvsRaw) {
-    try {
-      customList = JSON.parse(customPdvsRaw);
-    } catch (e) {
-      customList = [];
-    }
-  }
-  
-  const existsInCustom = customList.some(p => p.codigo === formattedCode);
-  
+
+  let customList = getCustomPdvsList();
+  const existsInCustom = customList.some(p => String(p.codigo || "").trim() === normalized.codigo);
+
   if (existsInCustom) {
-    customList = customList.map(p => p.codigo === formattedCode ? pdv : p);
+    customList = customList.map(p => String(p.codigo || "").trim() === normalized.codigo ? normalized : p);
   } else {
-    customList.push(pdv);
+    customList.push(normalized);
   }
-  
+
   localStorage.setItem("sstr_custom_pdvs_v1", JSON.stringify(customList));
   clearPdvCache();
-  return { success: true };
+  return { success: true, normalized };
+};
+
+export const deleteCustomPdvByCode = (codigo: string): PdvInfo[] => {
+  const cleanCode = String(codigo || "").trim();
+  const filtered = getCustomPdvsList().filter(p => String(p.codigo || "").trim() !== cleanCode);
+  if (typeof window !== "undefined") {
+    localStorage.setItem("sstr_custom_pdvs_v1", JSON.stringify(filtered));
+  }
+  clearPdvCache();
+  return filtered;
 };
 
 // Save multiple custom PDVs at once
-export const registerMultiplePdvs = (pdvs: PdvInfo[]): { success: boolean; count: number; error?: string } => {
+export const registerMultiplePdvs = (pdvs: PdvInfo[]): { success: boolean; count: number; error?: string; updatedList?: PdvInfo[] } => {
   if (typeof window === "undefined") return { success: false, count: 0, error: "Ambiente inválido" };
-  
-  let customList: PdvInfo[] = [];
-  const customPdvsRaw = localStorage.getItem("sstr_custom_pdvs_v1");
-  if (customPdvsRaw) {
-    try {
-      customList = JSON.parse(customPdvsRaw);
-    } catch (e) {
-      customList = [];
-    }
-  }
+
+  const customList = getCustomPdvsList();
 
   // Create a map of existing items for O(1) lookups and updates
   const customMap = new Map<string, PdvInfo>();
   for (const item of customList) {
     if (item && item.codigo) {
-      customMap.set(item.codigo.trim(), item);
+      customMap.set(String(item.codigo).trim(), normalizePdvInfo(item));
     }
   }
 
   let count = 0;
   for (const pdv of pdvs) {
-    const formattedCode = pdv.codigo.trim();
-    if (!formattedCode || !pdv.razaoSocial.trim() || !pdv.nomeFantasia.trim() || !pdv.municipio.trim()) {
+    const normalized = normalizePdvInfo(pdv);
+    if (!normalized.codigo || !normalized.razaoSocial || !normalized.nomeFantasia || !normalized.municipio) {
       continue;
     }
-    
-    customMap.set(formattedCode, pdv);
+
+    customMap.set(normalized.codigo, normalized);
     count++;
   }
 
@@ -168,5 +200,5 @@ export const registerMultiplePdvs = (pdvs: PdvInfo[]): { success: boolean; count
   }
 
   clearPdvCache();
-  return { success: true, count };
+  return { success: true, count, updatedList };
 };

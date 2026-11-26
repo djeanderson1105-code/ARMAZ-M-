@@ -34,17 +34,44 @@ import {
   Copy,
   FolderOpen,
   RotateCcw,
-  Users
+  Users,
+  Store,
+  UserPlus
 } from "lucide-react";
 
 // Helper to parse inversion product string into code, full product description, quantity and full formatted text
-const parseInversionProduct = (str: string | undefined, defaultQty: number = 1) => {
-  if (!str) return { code: "INVERSÃO", name: "Produto Não Especificado", qty: defaultQty, fullText: "INVERSÃO - Produto Não Especificado (Qtd: 1)" };
+const parseInversionProduct = (str: string | undefined, defaultQty: number = 1, defaultUm?: string) => {
+  let qty = Math.max(1, defaultQty || 1);
+  let um = (defaultUm || "sku").toLowerCase().trim();
+  if (um === "cx" || um === "caixa") um = "sku";
+
+  if (!str) {
+    const umLabel = um === "und" || um === "un" ? "UND" : "SKU";
+    return {
+      code: "INVERSÃO",
+      name: "Produto Não Especificado",
+      qty,
+      um,
+      fullText: `INVERSÃO - Produto Não Especificado (Qtd: ${qty} ${umLabel})`
+    };
+  }
   
-  let qty = defaultQty;
-  const qtyMatch = str.match(/\(Qtd:\s*(\d+)/i);
+  const qtyMatch = str.match(/\(Qtd:\s*(\d+)(?:\s*([a-zA-Z]+))?/i);
   if (qtyMatch) {
-    qty = parseInt(qtyMatch[1], 10);
+    const parsedQty = parseInt(qtyMatch[1], 10);
+    if (defaultQty > 1) {
+      qty = defaultQty;
+    } else if (parsedQty > 0) {
+      qty = parsedQty;
+    }
+    if (qtyMatch[2]) {
+      const parsedUm = qtyMatch[2].toLowerCase();
+      if (parsedUm === "und" || parsedUm === "un" || parsedUm === "unidade" || parsedUm === "unidades") {
+        um = "und";
+      } else {
+        um = "sku";
+      }
+    }
   }
 
   const cleanStr = str.replace(/\(Qtd:[^)]+\)/i, "").trim();
@@ -79,9 +106,10 @@ const parseInversionProduct = (str: string | undefined, defaultQty: number = 1) 
   }
 
   const codeDisplay = code !== "INVERSÃO" ? `#${code}` : code;
-  const fullText = `${codeDisplay} - ${name} (Qtd: ${qty})`;
+  const umLabel = um === "und" || um === "un" ? "UND" : "SKU";
+  const fullText = `${codeDisplay} - ${name} (Qtd: ${qty} ${umLabel})`;
 
-  return { code, name, qty, fullText };
+  return { code, name, qty, um, fullText };
 };
 import { jsPDF } from "jspdf";
 import html2canvas from "html2canvas";
@@ -91,6 +119,8 @@ import { exportRegistrationPdf, generatePdfFilename, NETWORK_REGISTROS_PATH } fr
 interface RepresentativePortalProps {
   records: ExchangeRecord[];
   onTransferApprovedRequest?: (newRecord: ExchangeRecord | ExchangeRecord[]) => void;
+  onNavigateToCadastroNb?: (nbCode?: string) => void;
+  onNavigateToCadastroColaborador?: () => void;
 }
 
 // Helper function to compress large camera raw images into ultra-lightweight JPEG Base64
@@ -223,7 +253,12 @@ const compressImage = (file: File, maxWidth: number = 800, maxHeight: number = 8
   });
 };
 
-export default function RepresentativePortal({ records, onTransferApprovedRequest }: RepresentativePortalProps) {
+export default function RepresentativePortal({
+  records,
+  onTransferApprovedRequest,
+  onNavigateToCadastroNb,
+  onNavigateToCadastroColaborador
+}: RepresentativePortalProps) {
   const { pendingRequests, savePendingRequest, deletePendingRequest, repsList, motoristasList, crewList } = useSstrData();
   // Helper to get solicitation number of any pending request
   const getSolicitacaoNum = (req: PendingRequest): string => {
@@ -1368,9 +1403,13 @@ export default function RepresentativePortal({ records, onTransferApprovedReques
       }
     }
 
-    const qty = parseInt(formQuantidade) || 1;
-    const isCx = (formUnidadeMedida || "").toLowerCase() === "cx" || (formUnidadeMedida || "").toLowerCase() === "caixa";
+    const isCx = (formUnidadeMedida || "").toLowerCase() === "cx" || (formUnidadeMedida || "").toLowerCase() === "sku" || (formUnidadeMedida || "").toLowerCase() === "caixa";
     const isUnd = !isCx;
+    const unitLabel = isUnd ? "un" : "sku";
+    const irQtd = parseInt(formInversaoIrQtd) || parseInt(formQuantidade) || 1;
+    const recolherQtd = parseInt(formInversaoRecolherQtd) || parseInt(formQuantidade) || 1;
+    const qty = formMotiveType === "Inversão" ? irQtd : (parseInt(formQuantidade) || 1);
+
     const calculatedHl = productDef ? calculateItemHL({
       codigo: productDef.codigo,
       quantidade: qty,
@@ -1398,18 +1437,18 @@ export default function RepresentativePortal({ records, onTransferApprovedReques
 
     const newItem = {
       id: `draft_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`,
-      itemCode: productDef ? productDef.codigo : "INVERSÃO",
+      itemCode: productDef ? productDef.codigo : (formInversaoIr.match(/^#?(\d+)/)?.[1] || "INVERSÃO"),
       itemDesc: productDef ? productDef.descricao : `Inversão: ${formInversaoIr.trim()} 🔄 ${formInversaoRecolher.trim()}`,
       quantidade: qty,
-      unidadeMedida: formUnidadeMedida || "und",
+      unidadeMedida: isUnd ? "und" : "cx",
       motivo: finalMotive,
       fatorEmbalagem: productDef ? productDef.fator : 12,
       fatorHecto: productDef ? productDef.fatorHecto : 0,
       hectolitros: calculatedHl,
       precoCalculated: calculatedPrice,
       customUnitPrice: productDef ? productDef.valor : 0,
-      produtoAhEnviar: formMotiveType === "Inversão" ? `${formInversaoIr.trim()} (Qtd: ${formInversaoIrQtd.trim() || qty} un)` : undefined,
-      produtoARecolher: formMotiveType === "Inversão" ? `${formInversaoRecolher.trim()} (Qtd: ${formInversaoRecolherQtd.trim() || qty} un)` : undefined,
+      produtoAhEnviar: formMotiveType === "Inversão" ? `${formInversaoIr.trim()} (Qtd: ${irQtd} ${unitLabel})` : undefined,
+      produtoARecolher: formMotiveType === "Inversão" ? `${formInversaoRecolher.trim()} (Qtd: ${recolherQtd} ${unitLabel})` : undefined,
     };
 
     setDraftItems(prev => [...prev, newItem]);
@@ -1480,21 +1519,25 @@ export default function RepresentativePortal({ records, onTransferApprovedReques
           productDef = PRODUCT_DATABASE.find(p => p.codigo === formItem.trim());
         }
 
-        const qty = parseInt(formQuantidade) || 1;
-        const irQtd = parseInt(formInversaoIrQtd) || qty;
-        const recolherQtd = parseInt(formInversaoRecolherQtd) || qty;
+        const isCx = (formUnidadeMedida || "").toLowerCase() === "cx" || (formUnidadeMedida || "").toLowerCase() === "sku" || (formUnidadeMedida || "").toLowerCase() === "caixa";
+        const isUnd = !isCx;
+        const unitLabel = isUnd ? "un" : "sku";
+        const irQtd = parseInt(formInversaoIrQtd) || parseInt(formQuantidade) || 1;
+        const recolherQtd = parseInt(formInversaoRecolherQtd) || parseInt(formQuantidade) || 1;
+        const qty = irQtd;
         const calculatedHl = productDef ? Number((qty * productDef.fatorHecto).toFixed(4)) : 0;
 
         const autoItem = {
           id: `draft_auto_${Date.now()}`,
-          itemCode: productDef ? productDef.codigo : "INVERSÃO",
+          itemCode: productDef ? productDef.codigo : (formInversaoIr.match(/^#?(\d+)/)?.[1] || "INVERSÃO"),
           itemDesc: productDef ? productDef.descricao : `Inversão: ${formInversaoIr.trim()} 🔄 ${formInversaoRecolher.trim()}`,
           quantidade: qty,
+          unidadeMedida: isUnd ? "und" : "cx",
           motivo: "Inversão",
           fatorHecto: productDef ? productDef.fatorHecto : 0,
           hectolitros: calculatedHl,
-          produtoAhEnviar: `${formInversaoIr.trim()} (Qtd: ${irQtd} un)`,
-          produtoARecolher: `${formInversaoRecolher.trim()} (Qtd: ${recolherQtd} un)`,
+          produtoAhEnviar: `${formInversaoIr.trim()} (Qtd: ${irQtd} ${unitLabel})`,
+          produtoARecolher: `${formInversaoRecolher.trim()} (Qtd: ${recolherQtd} ${unitLabel})`,
         };
         currentDrafts.push(autoItem);
       } else if (formItem.trim() && formQuantidade.trim()) {
@@ -1708,15 +1751,19 @@ export default function RepresentativePortal({ records, onTransferApprovedReques
       // Fallbacks on top-level properties for compatibility with older display cards
       item: firstItem.itemCode,
       quantidade: currentDrafts.reduce((sum, current) => sum + current.quantidade, 0),
+      unidadeMedida: firstItem.unidadeMedida || formUnidadeMedida || "cx",
       fatorHecto: firstItem.fatorHecto,
       hectolitros: totalAccumulatedHl,
       motivo: firstItem.motivo,
+      ...(firstItem.produtoAhEnviar ? { produtoAhEnviar: firstItem.produtoAhEnviar } : {}),
+      ...(firstItem.produtoARecolher ? { produtoARecolher: firstItem.produtoARecolher } : {}),
       
       items: currentDrafts.map(d => ({
         id: d.id,
         item: d.itemCode,
         descricao: d.itemDesc,
         quantidade: d.quantidade,
+        unidadeMedida: d.unidadeMedida || (formUnidadeMedida === "und" ? "und" : "cx"),
         motivo: d.motivo,
         fatorHecto: d.fatorHecto,
         hectolitros: d.hectolitros,
@@ -1991,6 +2038,17 @@ export default function RepresentativePortal({ records, onTransferApprovedReques
                     </button>
                   );
                 })}
+                {onNavigateToCadastroColaborador && (
+                  <button
+                    type="button"
+                    onClick={onNavigateToCadastroColaborador}
+                    className="w-full mt-2 py-2 px-3 bg-indigo-950/50 hover:bg-indigo-900/60 border border-indigo-800/50 text-indigo-300 hover:text-white rounded-xl flex items-center justify-center gap-1.5 text-[10px] font-mono font-bold transition-all cursor-pointer"
+                    title="Motorista ou ajudante não cadastrado? Ir para Cadastro de Colaboradores"
+                  >
+                    <UserPlus className="w-3.5 h-3.5" />
+                    <span>Motorista / Ajudante não cadastrado? Ir para Cadastro</span>
+                  </button>
+                )}
               </>
             )}
           </div>
@@ -2534,8 +2592,17 @@ export default function RepresentativePortal({ records, onTransferApprovedReques
                         }`}
                       />
                       {(() => {
+                        const cleanNb = formNb.trim();
+                        if (!cleanNb) return null;
                         const db = getPdvDatabase();
-                        const client = db[formNb.trim()];
+                        let client = db[cleanNb];
+                        if (!client) {
+                          const nbAsNum = parseInt(cleanNb, 10);
+                          if (!isNaN(nbAsNum)) {
+                            const foundKey = Object.keys(db).find(k => parseInt(k, 10) === nbAsNum);
+                            if (foundKey) client = db[foundKey];
+                          }
+                        }
                         if (client) {
                           return (
                             <span className="text-[10px] text-emerald-400 block mt-1 font-sans leading-tight">
@@ -2543,7 +2610,24 @@ export default function RepresentativePortal({ records, onTransferApprovedReques
                             </span>
                           );
                         }
-                        return null;
+                        return (
+                          <div className="mt-1.5 bg-slate-900 border border-amber-700/50 rounded-xl p-2 flex items-center justify-between gap-2 text-[10px]">
+                            <span className="text-amber-400 font-semibold leading-tight">
+                              ⚠️ NB não cadastrado no banco do PDV.
+                            </span>
+                            {onNavigateToCadastroNb && (
+                              <button
+                                type="button"
+                                onClick={() => onNavigateToCadastroNb(cleanNb)}
+                                title="Ir para tela de cadastro de NB (PDV)"
+                                className="inline-flex items-center gap-1 px-2 py-1 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg font-mono font-bold text-[9.5px] shrink-0 cursor-pointer transition-all shadow-sm"
+                              >
+                                <Store className="w-3.5 h-3.5" />
+                                <span>Cadastrar NB</span>
+                              </button>
+                            )}
+                          </div>
+                        );
                       })()}
                     </div>
                   </div>
@@ -2746,21 +2830,33 @@ export default function RepresentativePortal({ records, onTransferApprovedReques
                             </span>
                           )}
                         </label>
-                        <select
-                          value={formAjudante}
-                          onChange={(e) => setFormAjudante(e.target.value)}
-                          className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs font-mono font-semibold text-slate-200 focus:outline-none focus:border-indigo-500 cursor-pointer"
-                        >
-                          <option value="Não possui">-- Selecione o Ajudante ou 'Não possui' --</option>
-                          <option value="Não possui">Não possui</option>
-                          {(crewList && crewList.length > 0 ? crewList : LISTA_CREW)
-                            .filter((c: any) => c.cargo.toLowerCase().includes("ajudante") || c.cargo.toLowerCase().includes("auxiliar") || c.cargo.toLowerCase().includes("crew") || c.cargo.toLowerCase().includes("ajud"))
-                            .map((c: any) => (
-                              <option key={c.cpf || c.nome} value={c.nome}>
-                                {c.nome} ({c.cargo})
-                              </option>
-                            ))}
-                        </select>
+                        <div className="flex items-center gap-2">
+                          <select
+                            value={formAjudante}
+                            onChange={(e) => setFormAjudante(e.target.value)}
+                            className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs font-mono font-semibold text-slate-200 focus:outline-none focus:border-indigo-500 cursor-pointer"
+                          >
+                            <option value="Não possui">-- Selecione o Ajudante ou 'Não possui' --</option>
+                            <option value="Não possui">Não possui</option>
+                            {(crewList && crewList.length > 0 ? crewList : LISTA_CREW)
+                              .filter((c: any) => c.cargo.toLowerCase().includes("ajudante") || c.cargo.toLowerCase().includes("auxiliar") || c.cargo.toLowerCase().includes("crew") || c.cargo.toLowerCase().includes("ajud"))
+                              .map((c: any) => (
+                                <option key={c.cpf || c.nome} value={c.nome}>
+                                  {c.nome} ({c.cargo})
+                                </option>
+                              ))}
+                          </select>
+                          {onNavigateToCadastroColaborador && (
+                            <button
+                              type="button"
+                              onClick={onNavigateToCadastroColaborador}
+                              title="Ajudante / Motorista não cadastrado? Ir para Cadastro de Colaboradores"
+                              className="p-2 bg-indigo-950/70 hover:bg-indigo-600 border border-indigo-800/80 hover:border-indigo-400 text-indigo-300 hover:text-white rounded-xl shrink-0 transition-all cursor-pointer shadow-sm"
+                            >
+                              <UserPlus className="w-4 h-4" />
+                            </button>
+                          )}
+                        </div>
                       </div>
                       {formMotiveType === "Inversão" && (
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 p-4 bg-slate-950 border border-slate-850/80 rounded-xl mt-2.5 animate-fade-in text-left">
@@ -4008,13 +4104,17 @@ export default function RepresentativePortal({ records, onTransferApprovedReques
                       receiptRequest.items.map((subItem, idx) => {
                         const isFaltaSku = (subItem.motivo || receiptRequest.motivo || "").toLowerCase().includes("completo") || (subItem.motivo || receiptRequest.motivo || "").toLowerCase().includes("fechado");
                         const rawUm = String(subItem.unidadeMedida || "").toLowerCase();
-                        const unitStr = (rawUm === "sku" || isFaltaSku) ? "sku" : "und";
+                        const isSkuUnit = rawUm === "sku" || rawUm === "cx" || rawUm === "caixa" || isFaltaSku;
+                        const unitStr = isSkuUnit ? "sku" : "und";
+                        const isSwap = !!subItem.produtoAhEnviar || !!subItem.produtoARecolher || (subItem.motivo || "").toLowerCase().includes("invers");
+                        const pEnviar = isSwap ? parseInversionProduct(subItem.produtoAhEnviar, subItem.quantidade, unitStr) : null;
+                        const pRecolher = isSwap ? parseInversionProduct(subItem.produtoARecolher, subItem.quantidade, unitStr) : null;
 
                         return (
                           <div key={idx} className="border-b border-slate-100 pb-1.5 last:border-0 last:pb-0">
                             <div className="flex justify-between items-start gap-1 font-bold text-slate-900">
                               <span className="break-words max-w-[75%] text-[9px]">
-                                {subItem.item} - {subItem.descricao || PRODUCT_DATABASE.find(p => p.codigo === subItem.item)?.descricao || "Produto"}
+                                {pEnviar && pEnviar.code !== "INVERSÃO" ? `#${pEnviar.code} - ${pEnviar.name}` : (subItem.item && subItem.item !== "INVERSÃO" ? `#${subItem.item} - ${subItem.descricao || "Produto"}` : (subItem.descricao || "Produto Inversão"))}
                               </span>
                               <span className="shrink-0 text-right">{subItem.quantidade} {unitStr}</span>
                             </div>
@@ -4022,6 +4122,12 @@ export default function RepresentativePortal({ records, onTransferApprovedReques
                               <span>Motivo: {subItem.motivo || receiptRequest.motivo}</span>
                               {subItem.hectolitros ? <span>Volume: {subItem.hectolitros.toFixed(4)} HL</span> : null}
                             </div>
+                            {isSwap && (pEnviar || pRecolher) && (
+                              <div className="mt-1 p-1 bg-amber-50 rounded border border-amber-200 text-[8px] font-sans text-amber-900 space-y-0.5">
+                                {pEnviar && <div>➡️ <strong>Enviar:</strong> #{pEnviar.code} - {pEnviar.name} (Qtd: {subItem.quantidade} {unitStr})</div>}
+                                {pRecolher && <div>⬅️ <strong>Recolher:</strong> #{pRecolher.code} - {pRecolher.name} (Qtd: {subItem.quantidade} {unitStr})</div>}
+                              </div>
+                            )}
                           </div>
                         );
                       })
@@ -4030,7 +4136,8 @@ export default function RepresentativePortal({ records, onTransferApprovedReques
                       (() => {
                         const isFaltaSku = (receiptRequest.motivo || "").toLowerCase().includes("completo") || (receiptRequest.motivo || "").toLowerCase().includes("fechado");
                         const rawUm = String(receiptRequest.unidadeMedida || "").toLowerCase();
-                        const unitStr = (rawUm === "sku" || isFaltaSku) ? "sku" : "und";
+                        const isSkuUnit = rawUm === "sku" || rawUm === "cx" || rawUm === "caixa" || isFaltaSku;
+                        const unitStr = isSkuUnit ? "sku" : "und";
 
                         return (
                           <div className="pb-1">
@@ -4062,8 +4169,10 @@ export default function RepresentativePortal({ records, onTransferApprovedReques
                         const totalQty = receiptRequest.items && receiptRequest.items.length > 0 
                           ? receiptRequest.items.reduce((sum, curr) => sum + curr.quantidade, 0)
                           : receiptRequest.quantidade;
-                        const hasSku = receiptRequest.items?.some(it => (it.motivo || receiptRequest.motivo || "").toLowerCase().includes("completo") || (it.motivo || receiptRequest.motivo || "").toLowerCase().includes("fechado") || String(it.unidadeMedida || "").toLowerCase() === "sku")
-                          || (receiptRequest.motivo || "").toLowerCase().includes("completo") || (receiptRequest.motivo || "").toLowerCase().includes("fechado") || String(receiptRequest.unidadeMedida || "").toLowerCase() === "sku";
+                        const hasSku = receiptRequest.items?.some(it => {
+                          const u = String(it.unidadeMedida || "").toLowerCase();
+                          return u === "sku" || u === "cx" || u === "caixa" || (it.motivo || "").toLowerCase().includes("completo") || (it.motivo || "").toLowerCase().includes("fechado");
+                        }) || (receiptRequest.motivo || "").toLowerCase().includes("completo") || (receiptRequest.motivo || "").toLowerCase().includes("fechado") || ["sku", "cx", "caixa"].includes(String(receiptRequest.unidadeMedida || "").toLowerCase());
                         return `${totalQty} ${hasSku ? "sku(s)" : "und"}`;
                       })()}
                     </span>

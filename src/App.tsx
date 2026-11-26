@@ -121,6 +121,32 @@ function MainApp() {
   // Specific filter from clicking sector in dashboard view
   const [selectedSectorFilter, setSelectedSectorFilter] = useState<string | undefined>(undefined);
 
+  // Deep-link target for ManagersTab (e.g., jumping straight to NB/PDV or Collaborator/Crew registration)
+  const [managersTarget, setManagersTarget] = useState<{
+    subTab: "gestores" | "crew" | "rns" | "rotas" | "otimizacao" | "pdvs" | "produtos";
+    prefillNb?: string;
+    ts: number;
+  } | null>(null);
+
+  const handleNavigateToCadastroNb = (nbCode?: string) => {
+    setActivePortal("gestor");
+    setActiveTab("managers");
+    setManagersTarget({
+      subTab: "pdvs",
+      prefillNb: nbCode ? nbCode.trim() : "",
+      ts: Date.now()
+    });
+  };
+
+  const handleNavigateToCadastroColaborador = () => {
+    setActivePortal("gestor");
+    setActiveTab("managers");
+    setManagersTarget({
+      subTab: "crew",
+      ts: Date.now()
+    });
+  };
+
   const [syncNotice, setSyncNotice] = useState<{
     type: "quota" | "connection";
     message: string;
@@ -297,8 +323,8 @@ function MainApp() {
               </p>
               <p className="text-[9px] opacity-60 font-mono pt-0.5">
                 {syncNotice.type === "quota" 
-                  ? "Operando em Modo Off-line com cache local (localStorage/IndexedDB)." 
-                  : "Reconectando em segundo plano com algoritmo de retentativa..."}
+                  ? "Servidor Espelho em Tempo Real + Outbox Persistente ativos (Zero perda de dados e compartilhamento contínuo)." 
+                  : "Reconectando em segundo plano com retentativa e proteção Outbox..."}
               </p>
             </div>
             <button 
@@ -435,6 +461,8 @@ function MainApp() {
                 const updatedRecords = [...newArray, ...records];
                 saveStateToStorage(updatedRecords, batches);
               }}
+              onNavigateToCadastroNb={handleNavigateToCadastroNb}
+              onNavigateToCadastroColaborador={handleNavigateToCadastroColaborador}
             />
           </div>
         ) : !isManagerLoggedIn ? (
@@ -539,7 +567,10 @@ function MainApp() {
               )}
 
               {activeTab === "pending" && (
-                <PendingRequestsTab />
+                <PendingRequestsTab 
+                  onNavigateToCadastroNb={handleNavigateToCadastroNb}
+                  onNavigateToCadastroColaborador={handleNavigateToCadastroColaborador}
+                />
               )}
 
               {activeTab === "faltas" && (
@@ -551,7 +582,7 @@ function MainApp() {
               )}
 
               {activeTab === "managers" && (
-                <ManagersTab />
+                <ManagersTab initialSubTabRequest={managersTarget} />
               )}
 
               {activeTab === "dados" && (

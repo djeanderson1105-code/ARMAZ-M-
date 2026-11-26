@@ -28,7 +28,8 @@ import {
   Printer,
   Plus,
   Upload,
-  Pencil
+  Pencil,
+  Store
 } from "lucide-react";
 import { 
   getListaCrew, 
@@ -43,7 +44,7 @@ import {
   RequestItem
 } from "../types";
 import { PRODUCT_DATABASE, ProductInfo, calculateHectolitros, calculateItemHL, getProductsDatabase, clearProductsCache, setProductsCache, extractFatorFromDescricao } from "../data/products";
-import { getPdvDatabase, registerNewPdv, registerMultiplePdvs, clearPdvCache } from "../data/pdvData";
+import { getPdvDatabase, clearPdvCache } from "../data/pdvData";
 
 interface ManagerUser {
   username: string;
@@ -51,7 +52,15 @@ interface ManagerUser {
   name: string;
 }
 
-export default function ManagersTab() {
+interface ManagersTabProps {
+  initialSubTabRequest?: {
+    subTab: "gestores" | "crew" | "rns" | "rotas" | "otimizacao" | "pdvs" | "produtos";
+    prefillNb?: string;
+    ts: number;
+  } | null;
+}
+
+export default function ManagersTab({ initialSubTabRequest }: ManagersTabProps = {}) {
   const { 
     pendingRequests, 
     savePendingRequest, 
@@ -70,16 +79,28 @@ export default function ManagersTab() {
     deleteManager,
     vales,
     saveValeEntry,
-    records
+    records,
+    customPdvs,
+    saveCustomPdv,
+    saveCustomPdvsBulk,
+    deleteCustomPdv
   } = useSstrData();
   const requests = pendingRequests;
-  const [activeSubTab, setActiveSubTab] = useState<"gestores" | "crew" | "rns" | "rotas" | "otimizacao" | "pdvs" | "produtos">("gestores");
+  const [activeSubTab, setActiveSubTab] = useState<"gestores" | "crew" | "rns" | "rotas" | "otimizacao" | "pdvs" | "produtos">(
+    initialSubTabRequest?.subTab || "gestores"
+  );
 
   // PDV States
   const [pdvCode, setPdvCode] = useState("");
+  const [pdvDocumento, setPdvDocumento] = useState("");
   const [pdvRazaoSocial, setPdvRazaoSocial] = useState("");
   const [pdvNomeFantasia, setPdvNomeFantasia] = useState("");
+  const [pdvEndereco, setPdvEndereco] = useState("");
+  const [pdvComplemento, setPdvComplemento] = useState("");
+  const [pdvBairro, setPdvBairro] = useState("");
   const [pdvMunicipio, setPdvMunicipio] = useState("");
+  const [pdvUf, setPdvUf] = useState("PB");
+  const [pdvCep, setPdvCep] = useState("");
   const [searchPdv, setSearchPdv] = useState("");
   const [pdvDb, setPdvDb] = useState<Record<string, any>>({});
   const [customPdvKeys, setCustomPdvKeys] = useState<Set<string>>(new Set());
@@ -125,6 +146,7 @@ export default function ManagersTab() {
   // Single item entry states
   const [reqItem, setReqItem] = useState("");
   const [reqQuantidade, setReqQuantidade] = useState("");
+  const [reqUnidade, setReqUnidade] = useState<"sku" | "und">("sku");
   const [showItemSuggestions, setShowItemSuggestions] = useState(false);
 
   // Inversion fields
@@ -176,14 +198,16 @@ export default function ManagersTab() {
         setError("Especifique o Produto que deve ir e o Produto que deve ser recolhido para Inversão.");
         return;
       }
-      const qty = parseInt(reqQuantidade) || 1;
+      const qty = parseInt(reqInversaoIrQtd) || parseInt(reqQuantidade) || 1;
       const irQtd = parseInt(reqInversaoIrQtd) || qty;
       const recolherQtd = parseInt(reqInversaoRecolherQtd) || qty;
+      const um = reqUnidade === "und" ? "und" : "cx";
+      const unitLabel = um === "und" ? "un" : "sku";
 
       // try to locate code
-      const prodCode = reqItem.trim() || "INVERSÃO";
-      const productDef = PRODUCT_DATABASE.find(p => p.codigo === prodCode);
-      const factor = productDef?.fatorHecto || 0;
+      const prodCode = reqItem.trim() || (reqInversaoIr.match(/^#?(\d+)/)?.[1]) || "INVERSÃO";
+      const productDef = PRODUCT_DATABASE.find(p => p.codigo === prodCode || p.codigo === prodCode.replace(/^0+/, ""));
+      const factor = productDef?.fatorHecto || 0.0800;
       const calculatedHl = Number((qty * factor).toFixed(4));
 
       const newItem = {
@@ -191,11 +215,12 @@ export default function ManagersTab() {
         itemCode: prodCode,
         itemDesc: productDef ? productDef.descricao : `Inversão: ${reqInversaoIr.trim()} 🔄 ${reqInversaoRecolher.trim()}`,
         quantidade: qty,
+        unidadeMedida: um,
         motivo: "Inversão",
         fatorHecto: factor,
         hectolitros: calculatedHl,
-        produtoAhEnviar: `${reqInversaoIr.trim()} (Qtd: ${irQtd} un)`,
-        produtoARecolher: `${reqInversaoRecolher.trim()} (Qtd: ${recolherQtd} un)`
+        produtoAhEnviar: `${reqInversaoIr.trim()} (Qtd: ${irQtd} ${unitLabel})`,
+        produtoARecolher: `${reqInversaoRecolher.trim()} (Qtd: ${recolherQtd} ${unitLabel})`
       };
 
       setReqDraftItems([...reqDraftItems, newItem]);
@@ -309,12 +334,14 @@ export default function ManagersTab() {
           setError("Sua lista de itens está vazia. Adicione o item à lista ou complete os campos de Inversão.");
           return;
         }
-        const qty = parseInt(reqQuantidade) || 1;
+        const qty = parseInt(reqInversaoIrQtd) || parseInt(reqQuantidade) || 1;
         const irQtd = parseInt(reqInversaoIrQtd) || qty;
         const recolherQtd = parseInt(reqInversaoRecolherQtd) || qty;
-        const prodCode = reqItem.trim() || "INVERSÃO";
-        const productDef = PRODUCT_DATABASE.find(p => p.codigo === prodCode);
-        const factor = productDef?.fatorHecto || 0;
+        const um = reqUnidade === "und" ? "und" : "cx";
+        const unitLabel = um === "und" ? "un" : "sku";
+        const prodCode = reqItem.trim() || (reqInversaoIr.match(/^#?(\d+)/)?.[1]) || "INVERSÃO";
+        const productDef = PRODUCT_DATABASE.find(p => p.codigo === prodCode || p.codigo === prodCode.replace(/^0+/, ""));
+        const factor = productDef?.fatorHecto || 0.0800;
         const calculatedHl = Number((qty * factor).toFixed(4));
 
         finalDrafts.push({
@@ -322,11 +349,12 @@ export default function ManagersTab() {
           itemCode: prodCode,
           itemDesc: productDef ? productDef.descricao : `Inversão: ${reqInversaoIr.trim()} 🔄 ${reqInversaoRecolher.trim()}`,
           quantidade: qty,
+          unidadeMedida: um,
           motivo: "Inversão",
           fatorHecto: factor,
           hectolitros: calculatedHl,
-          produtoAhEnviar: `${reqInversaoIr.trim()} (Qtd: ${irQtd} un)`,
-          produtoARecolher: `${reqInversaoRecolher.trim()} (Qtd: ${recolherQtd} un)`
+          produtoAhEnviar: `${reqInversaoIr.trim()} (Qtd: ${irQtd} ${unitLabel})`,
+          produtoARecolher: `${reqInversaoRecolher.trim()} (Qtd: ${recolherQtd} ${unitLabel})`
         });
       } else {
         if (!reqItem.trim() || !reqQuantidade.trim()) {
@@ -450,15 +478,19 @@ export default function ManagersTab() {
         // Compat fallbacks
         item: firstItem.itemCode,
         quantidade: finalDrafts.reduce((sum, current) => sum + current.quantidade, 0),
+        unidadeMedida: (firstItem as any).unidadeMedida || reqUnidade || "cx",
         fatorHecto: firstItem.fatorHecto,
         hectolitros: totalAccumulatedHl,
         motivo: firstItem.motivo,
+        ...(firstItem.produtoAhEnviar ? { produtoAhEnviar: firstItem.produtoAhEnviar } : {}),
+        ...(firstItem.produtoARecolher ? { produtoARecolher: firstItem.produtoARecolher } : {}),
         
         items: finalDrafts.map(d => ({
           id: d.id,
           item: d.itemCode,
           descricao: d.itemDesc,
           quantidade: d.quantidade,
+          unidadeMedida: (d as any).unidadeMedida || reqUnidade || "cx",
           motivo: d.motivo,
           fatorHecto: d.fatorHecto,
           hectolitros: d.hectolitros,
@@ -787,26 +819,70 @@ export default function ManagersTab() {
 
   // Function to load PDVs
   const loadPdvDatabase = () => {
+    clearPdvCache();
     const db = getPdvDatabase();
     setPdvDb(db);
 
-    const customPdvsRaw = localStorage.getItem("sstr_custom_pdvs_v1");
-    if (customPdvsRaw) {
-      try {
-        const parsed: any[] = JSON.parse(customPdvsRaw);
-        const keys = new Set<string>(parsed.map((p: any) => p.codigo));
-        setCustomPdvKeys(keys);
-      } catch (e) {
-        console.error(e);
+    const keys = new Set<string>(
+      (customPdvs || [])
+        .map((p: any) => String(p?.codigo || "").trim())
+        .filter(Boolean)
+    );
+    if (keys.size === 0) {
+      const customPdvsRaw = localStorage.getItem("sstr_custom_pdvs_v1");
+      if (customPdvsRaw) {
+        try {
+          const parsed: any[] = JSON.parse(customPdvsRaw);
+          parsed.forEach((p: any) => {
+            if (p?.codigo) keys.add(String(p.codigo).trim());
+          });
+        } catch {}
       }
-    } else {
-      setCustomPdvKeys(new Set());
     }
+    setCustomPdvKeys(keys);
   };
 
   useEffect(() => {
     loadPdvDatabase();
-  }, [activeSubTab]);
+  }, [activeSubTab, customPdvs]);
+
+  useEffect(() => {
+    if (initialSubTabRequest) {
+      setActiveSubTab(initialSubTabRequest.subTab);
+      if (initialSubTabRequest.subTab === "pdvs" && initialSubTabRequest.prefillNb) {
+        const cleanPrefill = initialSubTabRequest.prefillNb.trim();
+        const db = getPdvDatabase();
+        const existing = db[cleanPrefill] || Object.values(db).find((p: any) => parseInt(p.codigo, 10) === parseInt(cleanPrefill, 10));
+        if (existing) {
+          setEditingPdvCode(existing.codigo);
+          setPdvCode(existing.codigo);
+          setPdvDocumento(existing.documento || "");
+          setPdvRazaoSocial(existing.razaoSocial || "");
+          setPdvNomeFantasia(existing.nomeFantasia || "");
+          setPdvEndereco(existing.endereco || "");
+          setPdvComplemento(existing.complemento || "");
+          setPdvBairro(existing.bairro || "");
+          setPdvMunicipio(existing.municipio || "");
+          setPdvUf(existing.uf || "PB");
+          setPdvCep(existing.cep || "");
+        } else {
+          setEditingPdvCode(null);
+          setPdvCode(cleanPrefill);
+          setPdvDocumento("");
+          setPdvRazaoSocial("");
+          setPdvNomeFantasia("");
+          setPdvEndereco("");
+          setPdvComplemento("");
+          setPdvBairro("");
+          setPdvMunicipio("");
+          setPdvUf("PB");
+          setPdvCep("");
+        }
+      }
+      setError(null);
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    }
+  }, [initialSubTabRequest]);
 
   // Load everything on mount and register storage listener for real-time updates
   useEffect(() => {
@@ -818,8 +894,10 @@ export default function ManagersTab() {
     handleLoadData();
 
     window.addEventListener("storage", handleLoadData);
+    window.addEventListener("sstr_collection_updated", handleLoadData as EventListener);
     return () => {
       window.removeEventListener("storage", handleLoadData);
+      window.removeEventListener("sstr_collection_updated", handleLoadData as EventListener);
     };
   }, []);
 
@@ -1225,86 +1303,102 @@ export default function ManagersTab() {
     });
   }, [approvedReplacements, filterEspelhoDate, searchEspelho]);
 
-  const handleRegisterPdv = (e: React.FormEvent) => {
+  const resetPdvForm = () => {
+    setPdvCode("");
+    setPdvDocumento("");
+    setPdvRazaoSocial("");
+    setPdvNomeFantasia("");
+    setPdvEndereco("");
+    setPdvComplemento("");
+    setPdvBairro("");
+    setPdvMunicipio("");
+    setPdvUf("PB");
+    setPdvCep("");
+    setEditingPdvCode(null);
+  };
+
+  const handleRegisterPdv = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
     setSuccess(null);
 
     const normCode = pdvCode.trim();
-    if (!normCode || !pdvRazaoSocial.trim() || !pdvNomeFantasia.trim() || !pdvMunicipio.trim()) {
-      setError("Por favor, preencha todos os campos obrigatórios.");
+    const normDoc = pdvDocumento.trim();
+    const normEndereco = pdvEndereco.trim();
+    const normBairro = pdvBairro.trim();
+    const normUf = (pdvUf.trim() || "PB").toUpperCase();
+
+    if (
+      !normCode ||
+      !normDoc ||
+      !pdvRazaoSocial.trim() ||
+      !pdvNomeFantasia.trim() ||
+      !normEndereco ||
+      !normBairro ||
+      !pdvMunicipio.trim()
+    ) {
+      setError("Preencha todos os campos obrigatórios: Código NB, CPF/CNPJ, Razão Social, Nome Fantasia, Endereço Completo, Bairro e Município.");
+      return;
+    }
+
+    const docDigits = normDoc.replace(/\D/g, "");
+    if (docDigits.length !== 11 && docDigits.length !== 14) {
+      setError("CPF ou CNPJ inválido. Informe 11 dígitos (CPF) ou 14 dígitos (CNPJ).");
+      return;
+    }
+
+    const formattedDoc =
+      docDigits.length === 11
+        ? `${docDigits.slice(0, 3)}.${docDigits.slice(3, 6)}.${docDigits.slice(6, 9)}-${docDigits.slice(9, 11)}`
+        : `${docDigits.slice(0, 2)}.${docDigits.slice(2, 5)}.${docDigits.slice(5, 8)}/${docDigits.slice(8, 12)}-${docDigits.slice(12, 14)}`;
+
+    const cepDigits = pdvCep.replace(/\D/g, "");
+    const formattedCep =
+      cepDigits.length === 8 ? `${cepDigits.slice(0, 5)}-${cepDigits.slice(5, 8)}` : pdvCep.trim();
+
+    if (editingPdvCode && normCode !== editingPdvCode && customPdvKeys.has(normCode)) {
+      setError(`O código de PDV #${normCode} já está cadastrado.`);
       return;
     }
 
     const pdv = {
       codigo: normCode,
+      documento: formattedDoc,
       razaoSocial: pdvRazaoSocial.trim().toUpperCase(),
-      nomeFantasia: pdvNomeFantasia.trim(),
-      municipio: pdvMunicipio.trim().toUpperCase()
+      nomeFantasia: pdvNomeFantasia.trim().toUpperCase(),
+      endereco: normEndereco.toUpperCase(),
+      complemento: pdvComplemento.trim().toUpperCase(),
+      bairro: normBairro.toUpperCase(),
+      municipio: pdvMunicipio.trim().toUpperCase(),
+      uf: normUf,
+      cep: formattedCep
     };
 
-    if (editingPdvCode) {
-      const customPdvsRaw = localStorage.getItem("sstr_custom_pdvs_v1");
-      let customList: any[] = [];
-      if (customPdvsRaw) {
-        try { customList = JSON.parse(customPdvsRaw); } catch(err) {}
-      }
-
-      if (normCode !== editingPdvCode) {
-        if (customList.some(p => p.codigo === normCode)) {
-          setError(`O código de PDV #${normCode} já está cadastrado.`);
-          return;
-        }
-
-        const filtered = customList.filter(p => p.codigo !== editingPdvCode);
-        localStorage.setItem("sstr_custom_pdvs_v1", JSON.stringify(filtered));
-      }
-
-      const res = registerNewPdv(pdv);
-      if (res.success) {
-        setSuccess(`PDV #${pdv.codigo} atualizado com sucesso!`);
-        setPdvCode("");
-        setPdvRazaoSocial("");
-        setPdvNomeFantasia("");
-        setPdvMunicipio("");
-        setEditingPdvCode(null);
-        loadPdvDatabase();
-        setTimeout(() => setSuccess(null), 3000);
-      } else {
-        setError(res.error || "Erro ao atualizar o PDV.");
-      }
-    } else {
-      const res = registerNewPdv(pdv);
-      if (res.success) {
-        setSuccess(`PDV #${pdv.codigo} cadastrado com sucesso!`);
-        setPdvCode("");
-        setPdvRazaoSocial("");
-        setPdvNomeFantasia("");
-        setPdvMunicipio("");
-        loadPdvDatabase();
-        setTimeout(() => setSuccess(null), 3000);
-      } else {
-        setError(res.error || "Erro ao registrar o PDV.");
-      }
+    try {
+      await saveCustomPdv(pdv, editingPdvCode || undefined);
+      setSuccess(
+        editingPdvCode
+          ? `PDV #${pdv.codigo} atualizado com endereço completo e salvo na plataforma!`
+          : `PDV #${pdv.codigo} cadastrado com sucesso e sincronizado!`
+      );
+      resetPdvForm();
+      loadPdvDatabase();
+      setTimeout(() => setSuccess(null), 4000);
+    } catch (err: any) {
+      setError(err?.message || "Erro ao salvar o PDV.");
     }
   };
 
-  const handleDeleteCustomPdv = (codigo: string) => {
+  const handleDeleteCustomPdv = async (codigo: string) => {
     setError(null);
     setSuccess(null);
-    const customPdvsRaw = localStorage.getItem("sstr_custom_pdvs_v1");
-    if (customPdvsRaw) {
-      try {
-        const list: any[] = JSON.parse(customPdvsRaw);
-        const filtered = list.filter(p => p.codigo !== codigo);
-        localStorage.setItem("sstr_custom_pdvs_v1", JSON.stringify(filtered));
-        clearPdvCache();
-        loadPdvDatabase();
-        setSuccess(`PDV #${codigo} excluído com sucesso!`);
-        setTimeout(() => setSuccess(null), 3000);
-      } catch (e: any) {
-        setError("Erro ao excluir PDV: " + e.message);
-      }
+    try {
+      await deleteCustomPdv(codigo);
+      loadPdvDatabase();
+      setSuccess(`PDV #${codigo} excluído com sucesso!`);
+      setTimeout(() => setSuccess(null), 3000);
+    } catch (e: any) {
+      setError("Erro ao excluir PDV: " + e.message);
     }
   };
 
@@ -1454,16 +1548,16 @@ export default function ManagersTab() {
         setError("Nenhum PDV válido foi extraído do arquivo.");
         return;
       }
-      
-      const res = registerMultiplePdvs(importedPdvs);
-      if (res.success) {
-        setSuccess(`${res.count} PDVs cadastrados/atualizados com sucesso a partir do arquivo!`);
-        clearPdvCache();
-        loadPdvDatabase();
-        setTimeout(() => setSuccess(null), 5000);
-      } else {
-        setError(res.error || "Ocorreu um erro ao importar os PDVs.");
-      }
+
+      saveCustomPdvsBulk(importedPdvs)
+        .then(count => {
+          setSuccess(`${count} PDVs cadastrados/atualizados e sincronizados em tempo real!`);
+          loadPdvDatabase();
+          setTimeout(() => setSuccess(null), 5000);
+        })
+        .catch((err: any) => {
+          setError(err?.message || "Ocorreu um erro ao importar os PDVs.");
+        });
     } catch (err: any) {
       setError("Falha ao analisar o arquivo: " + err.message);
     }
@@ -4007,7 +4101,30 @@ export default function ManagersTab() {
                         </div>
                       );
                     }
-                    return null;
+                    return (
+                      <div className="mt-1.5 bg-slate-900 border border-amber-700/50 rounded-xl p-2 flex items-center justify-between gap-2 text-[10.5px]">
+                        <span className="text-amber-400 font-semibold leading-tight">
+                          ⚠️ NB não cadastrado no banco do PDV.
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingPdvCode(null);
+                            setPdvCode(cleanNb);
+                            setPdvRazaoSocial("");
+                            setPdvNomeFantasia("");
+                            setPdvMunicipio("");
+                            setActiveSubTab("pdvs");
+                            window.scrollTo({ top: 0, behavior: "smooth" });
+                          }}
+                          title="Ir para tela de cadastro de PDV (NB)"
+                          className="inline-flex items-center gap-1 px-2 py-1 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg font-mono font-bold text-[10px] shrink-0 cursor-pointer transition-all shadow-sm"
+                        >
+                          <Store className="w-3.5 h-3.5" />
+                          <span>Cadastrar NB</span>
+                        </button>
+                      </div>
+                    );
                   })()}
                 </div>
 
@@ -4016,18 +4133,31 @@ export default function ManagersTab() {
                   <label className="text-[10px] font-bold text-slate-450 uppercase font-mono block">
                     Motorista de Distribuição
                   </label>
-                  <select
-                    value={reqMotorista}
-                    onChange={(e) => setReqMotorista(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 focus:border-emerald-500 focus:outline-none"
-                  >
-                    <option value="">-- Selecione o Motorista --</option>
-                    {crewList.filter(c => c.cargo.includes("MOTORISTA")).map((crew) => (
-                      <option key={crew.cpf} value={crew.nome}>
-                        {crew.nome}
-                      </option>
-                    ))}
-                  </select>
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      value={reqMotorista}
+                      onChange={(e) => setReqMotorista(e.target.value)}
+                      className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 focus:border-emerald-500 focus:outline-none"
+                    >
+                      <option value="">-- Selecione o Motorista --</option>
+                      {(crewList && crewList.length > 0 ? crewList : getListaCrew()).filter(c => c.cargo.toUpperCase().includes("MOTORISTA")).map((crew) => (
+                        <option key={crew.cpf || crew.nome} value={crew.nome}>
+                          {crew.nome}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveSubTab("crew");
+                        window.scrollTo({ top: 0, behavior: "smooth" });
+                      }}
+                      title="Motorista não cadastrado? Ir para Cadastro de Colaboradores"
+                      className="p-2 bg-indigo-950/70 hover:bg-indigo-600 border border-indigo-800/80 hover:border-indigo-400 text-indigo-300 hover:text-white rounded-lg shrink-0 transition-all cursor-pointer"
+                    >
+                      <UserPlus className="w-4 h-4" />
+                    </button>
+                  </div>
                 </div>
 
                 {/* Ajudante 1 */}
@@ -4035,18 +4165,31 @@ export default function ManagersTab() {
                   <label className="text-[10px] font-bold text-slate-450 uppercase font-mono block">
                     Ajudante 1
                   </label>
-                  <select
-                    value={reqAjudante1}
-                    onChange={(e) => setReqAjudante1(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 focus:border-emerald-500 focus:outline-none"
-                  >
-                    <option value="">-- Selecione Ajudante 1 --</option>
-                    {crewList.filter(c => c.cargo.includes("AJUDANTE")).map((crew) => (
-                      <option key={crew.cpf} value={crew.nome}>
-                        {crew.nome}
-                      </option>
-                    ))}
-                  </select>
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      value={reqAjudante1}
+                      onChange={(e) => setReqAjudante1(e.target.value)}
+                      className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 focus:border-emerald-500 focus:outline-none"
+                    >
+                      <option value="">-- Selecione Ajudante 1 --</option>
+                      {(crewList && crewList.length > 0 ? crewList : getListaCrew()).filter(c => c.cargo.toUpperCase().includes("AJUDANTE") || c.cargo.toUpperCase().includes("AUXILIAR")).map((crew) => (
+                        <option key={crew.cpf || crew.nome} value={crew.nome}>
+                          {crew.nome}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveSubTab("crew");
+                        window.scrollTo({ top: 0, behavior: "smooth" });
+                      }}
+                      title="Ajudante não cadastrado? Ir para Cadastro de Colaboradores"
+                      className="p-2 bg-indigo-950/70 hover:bg-indigo-600 border border-indigo-800/80 hover:border-indigo-400 text-indigo-300 hover:text-white rounded-lg shrink-0 transition-all cursor-pointer"
+                    >
+                      <UserPlus className="w-4 h-4" />
+                    </button>
+                  </div>
                 </div>
 
                 {/* Ajudante 2 */}
@@ -4054,18 +4197,31 @@ export default function ManagersTab() {
                   <label className="text-[10px] font-bold text-slate-450 uppercase font-mono block">
                     Ajudante 2
                   </label>
-                  <select
-                    value={reqAjudante2}
-                    onChange={(e) => setReqAjudante2(e.target.value)}
-                    className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 focus:border-emerald-500 focus:outline-none"
-                  >
-                    <option value="">-- Selecione Ajudante 2 --</option>
-                    {crewList.filter(c => c.cargo.includes("AJUDANTE")).map((crew) => (
-                      <option key={crew.cpf} value={crew.nome}>
-                        {crew.nome}
-                      </option>
-                    ))}
-                  </select>
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      value={reqAjudante2}
+                      onChange={(e) => setReqAjudante2(e.target.value)}
+                      className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200 focus:border-emerald-500 focus:outline-none"
+                    >
+                      <option value="">-- Selecione Ajudante 2 --</option>
+                      {(crewList && crewList.length > 0 ? crewList : getListaCrew()).filter(c => c.cargo.toUpperCase().includes("AJUDANTE") || c.cargo.toUpperCase().includes("AUXILIAR")).map((crew) => (
+                        <option key={crew.cpf || crew.nome} value={crew.nome}>
+                          {crew.nome}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveSubTab("crew");
+                        window.scrollTo({ top: 0, behavior: "smooth" });
+                      }}
+                      title="Ajudante não cadastrado? Ir para Cadastro de Colaboradores"
+                      className="p-2 bg-indigo-950/70 hover:bg-indigo-600 border border-indigo-800/80 hover:border-indigo-400 text-indigo-300 hover:text-white rounded-lg shrink-0 transition-all cursor-pointer"
+                    >
+                      <UserPlus className="w-4 h-4" />
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
@@ -4192,6 +4348,60 @@ export default function ManagersTab() {
                         ))}
                       </div>
                     )}
+                  </div>
+
+                  {/* Quantities, Unit and Add Button for Inversion */}
+                  <div className="grid grid-cols-1 md:grid-cols-4 gap-3 items-end pt-2 border-t border-slate-850/80">
+                    <div className="space-y-1">
+                      <label className="text-[9px] font-bold text-slate-400 font-mono uppercase block">Qtd a Enviar:</label>
+                      <input
+                        type="number"
+                        min="1"
+                        placeholder="Ex: 2"
+                        value={reqInversaoIrQtd}
+                        onChange={(e) => {
+                          setReqInversaoIrQtd(e.target.value);
+                          if (!reqInversaoRecolherQtd) setReqInversaoRecolherQtd(e.target.value);
+                          setReqQuantidade(e.target.value);
+                        }}
+                        className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 font-mono focus:border-amber-500 focus:outline-none"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="text-[9px] font-bold text-slate-400 font-mono uppercase block">Qtd a Recolher:</label>
+                      <input
+                        type="number"
+                        min="1"
+                        placeholder="Ex: 2"
+                        value={reqInversaoRecolherQtd}
+                        onChange={(e) => setReqInversaoRecolherQtd(e.target.value)}
+                        className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 font-mono focus:border-indigo-500 focus:outline-none"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="text-[9px] font-bold text-slate-400 font-mono uppercase block">Unidade:</label>
+                      <select
+                        value={reqUnidade}
+                        onChange={(e) => setReqUnidade(e.target.value as "sku" | "und")}
+                        className="w-full bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 font-mono focus:border-emerald-500 focus:outline-none cursor-pointer font-bold"
+                      >
+                        <option value="sku">SKU (Caixa Fechada)</option>
+                        <option value="und">UND (Unidade Avulsa)</option>
+                      </select>
+                    </div>
+
+                    <div>
+                      <button
+                        type="button"
+                        onClick={handleAddReqDraftItem}
+                        className="w-full py-1.5 px-3 bg-emerald-600 hover:bg-emerald-500 text-white font-mono text-xs rounded-lg flex items-center justify-center gap-1.5 cursor-pointer font-bold transition-all shadow"
+                      >
+                        <Plus className="w-4 h-4" />
+                        Adicionar Inversão
+                      </button>
+                    </div>
                   </div>
                 </div>
               )}
@@ -4426,17 +4636,31 @@ export default function ManagersTab() {
               {editingPdvCode ? `Editar PDV #${editingPdvCode}` : "Cadastrar Novo PDV (NB)"}
             </h3>
             
-            <form onSubmit={handleRegisterPdv} className="space-y-4">
-              <div className="space-y-1">
-                <label className="text-[10px] text-slate-400 font-mono block">Código SSTR (NB) <span className="text-red-500">*</span></label>
-                <input
-                  type="text"
-                  required
-                  placeholder="Ex: 5000"
-                  value={pdvCode}
-                  onChange={(e) => setPdvCode(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-200 font-mono focus:border-indigo-500 focus:outline-none"
-                />
+            <form onSubmit={handleRegisterPdv} className="space-y-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <label className="text-[10px] text-slate-400 font-mono block">Código SSTR (NB) <span className="text-red-500">*</span></label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="Ex: 5000"
+                    value={pdvCode}
+                    onChange={(e) => setPdvCode(e.target.value)}
+                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-200 font-mono focus:border-indigo-500 focus:outline-none"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label className="text-[10px] text-slate-400 font-mono block">CPF ou CNPJ <span className="text-red-500">*</span></label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="000.000.000-00 ou 00.000.000/0001-00"
+                    value={pdvDocumento}
+                    onChange={(e) => setPdvDocumento(e.target.value)}
+                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-200 font-mono focus:border-indigo-500 focus:outline-none"
+                  />
+                </div>
               </div>
 
               <div className="space-y-1">
@@ -4447,7 +4671,7 @@ export default function ManagersTab() {
                   placeholder="Ex: DAVI DOMINGOS DA SILVA"
                   value={pdvRazaoSocial}
                   onChange={(e) => setPdvRazaoSocial(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-200 font-sans focus:border-indigo-500 focus:outline-none"
+                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-200 font-sans uppercase focus:border-indigo-500 focus:outline-none"
                 />
               </div>
 
@@ -4456,27 +4680,88 @@ export default function ManagersTab() {
                 <input
                   type="text"
                   required
-                  placeholder="Ex: Conv Gratidao"
+                  placeholder="Ex: CONV GRATIDAO"
                   value={pdvNomeFantasia}
                   onChange={(e) => setPdvNomeFantasia(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-200 font-sans focus:border-indigo-500 focus:outline-none"
+                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-200 font-sans uppercase focus:border-indigo-500 focus:outline-none"
                 />
               </div>
 
               <div className="space-y-1">
-                <label className="text-[10px] text-slate-400 font-mono block">Município <span className="text-red-500">*</span></label>
+                <label className="text-[10px] text-slate-400 font-mono block">Endereço Completo (Rua/Av. e Nº) <span className="text-red-500">*</span></label>
                 <input
                   type="text"
                   required
-                  placeholder="Ex: GUARABIRA"
-                  value={pdvMunicipio}
-                  onChange={(e) => setPdvMunicipio(e.target.value)}
-                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-200 font-sans focus:border-indigo-500 focus:outline-none"
+                  placeholder="Ex: RUA JOSE BONIFACIO, 125"
+                  value={pdvEndereco}
+                  onChange={(e) => setPdvEndereco(e.target.value)}
+                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-200 font-sans uppercase focus:border-indigo-500 focus:outline-none"
                 />
               </div>
 
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="space-y-1">
+                  <label className="text-[10px] text-slate-400 font-mono block">Bairro <span className="text-red-500">*</span></label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="Ex: CENTRO"
+                    value={pdvBairro}
+                    onChange={(e) => setPdvBairro(e.target.value)}
+                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-200 font-sans uppercase focus:border-indigo-500 focus:outline-none"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label className="text-[10px] text-slate-400 font-mono block">Complemento</label>
+                  <input
+                    type="text"
+                    placeholder="Ex: GALPÃO A / PRÓX. PRAÇA"
+                    value={pdvComplemento}
+                    onChange={(e) => setPdvComplemento(e.target.value)}
+                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-200 font-sans uppercase focus:border-indigo-500 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-12 gap-2.5">
+                <div className="col-span-6 space-y-1">
+                  <label className="text-[10px] text-slate-400 font-mono block">Município <span className="text-red-500">*</span></label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="Ex: GUARABIRA"
+                    value={pdvMunicipio}
+                    onChange={(e) => setPdvMunicipio(e.target.value)}
+                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-200 font-sans uppercase focus:border-indigo-500 focus:outline-none"
+                  />
+                </div>
+                <div className="col-span-2 space-y-1">
+                  <label className="text-[10px] text-slate-400 font-mono block">UF <span className="text-red-500">*</span></label>
+                  <input
+                    type="text"
+                    required
+                    maxLength={2}
+                    placeholder="PB"
+                    value={pdvUf}
+                    onChange={(e) => setPdvUf(e.target.value.toUpperCase())}
+                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-2 py-2 text-xs text-center text-slate-200 font-mono uppercase focus:border-indigo-500 focus:outline-none"
+                  />
+                </div>
+                <div className="col-span-4 space-y-1">
+                  <label className="text-[10px] text-slate-400 font-mono block">CEP</label>
+                  <input
+                    type="text"
+                    placeholder="58200-000"
+                    value={pdvCep}
+                    onChange={(e) => setPdvCep(e.target.value)}
+                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-200 font-mono focus:border-indigo-500 focus:outline-none"
+                  />
+                </div>
+              </div>
+
               {editingPdvCode ? (
-                <div className="flex gap-2">
+                <div className="flex gap-2 pt-1">
                   <button
                     type="submit"
                     className="flex-1 py-2.5 px-4 bg-indigo-600 hover:bg-indigo-500 text-white font-mono text-xs font-bold rounded-xl shadow-lg shadow-indigo-950/20 cursor-pointer transition-all uppercase tracking-wider"
@@ -4485,13 +4770,7 @@ export default function ManagersTab() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => {
-                      setPdvCode("");
-                      setPdvRazaoSocial("");
-                      setPdvNomeFantasia("");
-                      setPdvMunicipio("");
-                      setEditingPdvCode(null);
-                    }}
+                    onClick={resetPdvForm}
                     className="px-4 py-2.5 bg-slate-800 hover:bg-slate-750 text-slate-350 hover:text-white font-sans font-semibold text-xs rounded-xl transition-colors cursor-pointer text-center block"
                   >
                     Cancelar
@@ -4620,27 +4899,51 @@ export default function ManagersTab() {
                   ) : (
                     filteredPdvs.slice(0, 100).map((pdv: any) => {
                       const isCustom = customPdvKeys.has(pdv.codigo);
+                      const fullAddress = [
+                        pdv.endereco,
+                        pdv.complemento,
+                        pdv.bairro ? `BAIRRO: ${pdv.bairro}` : "",
+                        pdv.cep ? `CEP: ${pdv.cep}` : ""
+                      ].filter(Boolean).join(" • ");
                       return (
                         <tr key={pdv.codigo} className="hover:bg-slate-850/30 text-slate-350">
-                          <td className="p-3 font-mono font-bold text-white text-xs">{pdv.codigo}</td>
-                          <td className="p-3 space-y-0.5">
+                          <td className="p-3 font-mono font-bold text-white text-xs align-top">
+                            <div>{pdv.codigo}</div>
+                            {pdv.documento && (
+                              <div className="text-[9.5px] text-indigo-300 font-normal mt-0.5">{pdv.documento}</div>
+                            )}
+                          </td>
+                          <td className="p-3 space-y-0.5 align-top">
                             <p className="font-bold text-slate-200 uppercase text-xs">{pdv.razaoSocial}</p>
                             <p className="text-[10px] text-slate-400 font-mono uppercase">{pdv.nomeFantasia}</p>
+                            {fullAddress ? (
+                              <p className="text-[10px] text-emerald-400/90 font-sans uppercase leading-tight pt-0.5">{fullAddress}</p>
+                            ) : (
+                              <p className="text-[10px] text-amber-400/80 font-mono italic pt-0.5">Endereço incompleto</p>
+                            )}
                           </td>
-                          <td className="p-3 text-slate-300 font-mono uppercase text-[11px]">{pdv.municipio}</td>
-                           <td className="p-3 text-center">
+                          <td className="p-3 text-slate-300 font-mono uppercase text-[11px] align-top">
+                            {pdv.municipio}{pdv.uf ? ` - ${pdv.uf}` : ""}
+                          </td>
+                           <td className="p-3 text-center align-top">
                             <div className="inline-flex items-center gap-1.5 justify-center">
                               <button
                                 type="button"
                                 onClick={() => {
                                   setEditingPdvCode(pdv.codigo);
                                   setPdvCode(pdv.codigo);
-                                  setPdvRazaoSocial(pdv.razaoSocial);
-                                  setPdvNomeFantasia(pdv.nomeFantasia);
-                                  setPdvMunicipio(pdv.municipio);
+                                  setPdvDocumento(pdv.documento || "");
+                                  setPdvRazaoSocial(pdv.razaoSocial || "");
+                                  setPdvNomeFantasia(pdv.nomeFantasia || "");
+                                  setPdvEndereco(pdv.endereco || "");
+                                  setPdvComplemento(pdv.complemento || "");
+                                  setPdvBairro(pdv.bairro || "");
+                                  setPdvMunicipio(pdv.municipio || "");
+                                  setPdvUf(pdv.uf || "PB");
+                                  setPdvCep(pdv.cep || "");
                                 }}
                                 className="p-1.5 bg-slate-950 text-slate-400 hover:text-indigo-400 border border-slate-850 hover:border-slate-800 rounded-lg transition-colors cursor-pointer"
-                                title="Editar dados do PDV"
+                                title="Editar dados e endereço completo do PDV"
                               >
                                 <Pencil className="w-3.5 h-3.5" />
                               </button>

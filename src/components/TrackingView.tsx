@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from "react";
+import React, { useState, useMemo, useCallback } from "react";
 import { ExchangeRecord, PendingRequest, REPRESENTATIVOS_SETOR } from "../types";
 import { Search, Eye, Filter, CheckCircle2, AlertCircle, HelpCircle, X, ExternalLink, RefreshCw, UserCheck, Calendar, AlertTriangle, Layers, ChevronLeft, ChevronRight, ChevronUp, ChevronDown, DollarSign, ClipboardList, Percent, TrendingUp, Package, Tag, FileText, Download, Loader2 } from "lucide-react";
 import { getRecordHL } from "../utils/hectoFactors";
@@ -103,7 +103,8 @@ export const checkRecordSearchMatch = (r: ExchangeRecord, searchTerm: string, se
     const motMatch = !!r.nomeMotorista && r.nomeMotorista.toLowerCase().includes(normSearch);
     const nameWordRegex = new RegExp(`(^|\\D)${normSearch}(\\D|$)`, "i");
     const nameMatch = nameWordRegex.test(r.nomeCliente || "");
-    return nbMatch || nameMatch || solMatch || nfMatch || mapaMatch || prodMatch || motMatch;
+    const dateMatch = (r.dataSolicitacao || "").includes(normSearch);
+    return nbMatch || nameMatch || solMatch || nfMatch || mapaMatch || prodMatch || motMatch || dateMatch;
   }
 
   return (
@@ -114,7 +115,8 @@ export const checkRecordSearchMatch = (r: ExchangeRecord, searchTerm: string, se
     (r.produto || "").includes(normSearch) ||
     (r.nf || "").toLowerCase().includes(normSearch) ||
     (!!r.nomeMotorista && r.nomeMotorista.toLowerCase().includes(normSearch)) ||
-    (!!r.mapa && r.mapa.includes(normSearch))
+    (!!r.mapa && r.mapa.includes(normSearch)) ||
+    (r.dataSolicitacao || "").includes(normSearch)
   );
 };
 
@@ -188,6 +190,34 @@ export default function TrackingView({ records, pendingRequests = [], onUpdateRe
     if (parts.length !== 3) return isoDateStr;
     return `${parts[2]}/${parts[1]}/${parts[0]}`;
   };
+
+  // Helper to normalize any date string to YYYY-MM-DD
+  const normalizeToISO = useCallback((dateStr?: string | null): string | null => {
+    if (!dateStr) return null;
+    const clean = dateStr.trim().split(" ")[0];
+    if (!clean) return null;
+    if (/^\d{4}-\d{2}-\d{2}$/.test(clean)) return clean;
+    return convertToISODate(clean);
+  }, []);
+
+  // Strict date filter check matching active date inputs (Data Inicial / Data Final)
+  const isDateInActiveFilter = useCallback((dateStr?: string | null): boolean => {
+    if (!startDate && !endDate) return true;
+    if (!dateStr) return false;
+    const iso = normalizeToISO(dateStr);
+    if (!iso) return false;
+
+    const startIso = normalizeToISO(startDate);
+    const endIso = normalizeToISO(endDate);
+
+    // If only startDate is set, filter strictly for that day; if a range is provided, check bounds
+    const effectiveStart = startIso;
+    const effectiveEnd = endIso || startIso;
+
+    if (effectiveStart && iso < effectiveStart) return false;
+    if (effectiveEnd && iso > effectiveEnd) return false;
+    return true;
+  }, [startDate, endDate, normalizeToISO]);
   
   // Custom manual action states
   const [reviewStatus, setReviewStatus] = useState<string>("");
@@ -382,18 +412,7 @@ export default function TrackingView({ records, pendingRequests = [], onUpdateRe
       }
 
       // 4. Date match (Data Inicial & Data Final range check)
-      let matchDate = true;
-      const isoDate = convertToISODate(r.dataSolicitacao);
-      if (isoDate) {
-        if (startDate && isoDate < startDate) {
-          matchDate = false;
-        }
-        if (endDate && isoDate > endDate) {
-          matchDate = false;
-        }
-      } else if (startDate || endDate) {
-        matchDate = false;
-      }
+      const matchDate = isDateInActiveFilter(r.dataSolicitacao);
 
       // 5. Reason match
       let matchReason = true;
@@ -876,18 +895,7 @@ export default function TrackingView({ records, pendingRequests = [], onUpdateRe
         matchSector = r.setorVenda === selectedSector;
       }
 
-      let matchDate = true;
-      const isoDate = convertToISODate(r.dataSolicitacao);
-      if (isoDate) {
-        if (startDate && isoDate < startDate) {
-          matchDate = false;
-        }
-        if (endDate && isoDate > endDate) {
-          matchDate = false;
-        }
-      } else if (startDate || endDate) {
-        matchDate = false;
-      }
+      const matchDate = isDateInActiveFilter(r.dataSolicitacao);
 
       let matchReason = true;
       if (selectedReason !== "todos") {
@@ -977,18 +985,7 @@ export default function TrackingView({ records, pendingRequests = [], onUpdateRe
       }
 
       // 4. Date match (Data Inicial & Data Final range check)
-      let matchDate = true;
-      const isoDate = convertToISODate(r.dataSolicitacao);
-      if (isoDate) {
-        if (startDate && isoDate < startDate) {
-          matchDate = false;
-        }
-        if (endDate && isoDate > endDate) {
-          matchDate = false;
-        }
-      } else if (startDate || endDate) {
-        matchDate = false;
-      }
+      const matchDate = isDateInActiveFilter(r.dataSolicitacao);
 
       // 5. Reason match
       let matchReason = true;
@@ -1415,17 +1412,18 @@ export default function TrackingView({ records, pendingRequests = [], onUpdateRe
     // 5. Ensure ALL solicitations with origin "Customer" / "Costumer" in Column BK (03.18.05) appear in duplicate audit
     const remainingCustomerSols = solsList.filter(sol => sol.isCustomerOrigin && !includedCustomerSolIds.has(sol.solicitacao));
 
-    // Group remaining customer solicitations by client NB
-    const customerByClient: Record<string, typeof solsList> = {};
+    // Group remaining customer solicitations by client NB and date to keep cards coherent and time-bound
+    const customerByClientDate: Record<string, typeof solsList> = {};
     remainingCustomerSols.forEach(sol => {
-      const clientKey = sol.codigoCliente || sol.solicitacao;
-      if (!customerByClient[clientKey]) {
-        customerByClient[clientKey] = [];
+      const rawDate = sol.dataSolicitacao ? sol.dataSolicitacao.split(" ")[0].trim() : "sem_data";
+      const clientKey = `${sol.codigoCliente || sol.solicitacao}_${rawDate}`;
+      if (!customerByClientDate[clientKey]) {
+        customerByClientDate[clientKey] = [];
       }
-      customerByClient[clientKey].push(sol);
+      customerByClientDate[clientKey].push(sol);
     });
 
-    Object.entries(customerByClient).forEach(([clientKey, custSols], idx) => {
+    Object.entries(customerByClientDate).forEach(([clientKey, custSols], idx) => {
       const mappedSols = custSols.map(sol => {
         const statusClean = sol.status.toLowerCase().trim();
         let adviceType: "keep_approved" | "already_reproved" | "reject_duplicate_approved" | "approve_recommended" | "reject_duplicate_pending" = "reject_duplicate_pending";
@@ -1469,6 +1467,7 @@ export default function TrackingView({ records, pendingRequests = [], onUpdateRe
         key: `customer_audit_${clientKey}_${idx}`,
         codigoCliente: firstSol.codigoCliente,
         nomeCliente: firstSol.nomeCliente,
+        dataSolicitacao: firstSol.dataSolicitacao,
         isCustomerAudit: true,
         records: flatGroupRecords,
         solicitations: mappedSols
@@ -1485,26 +1484,48 @@ export default function TrackingView({ records, pendingRequests = [], onUpdateRe
     return list;
   }, [records, pendingRequests]);
 
-  // Filter duplicate groups based on dropdown/search filters
+  // Filter duplicate groups based on dropdown/search filters, strictly obeying active date ranges
   const filteredDuplicateGroups = useMemo(() => {
-    return allDuplicateGroups.filter(g => {
-      // Sub-filter inside duplicates view
-      if (duplicatesSubFilter === "customer") {
-        const hasCust = g.isCustomerAudit || g.solicitations.some((s: any) => s.isCustomerOrigin);
-        if (!hasCust) return false;
-      } else if (duplicatesSubFilter === "promax") {
-        const onlyPromax = !g.isCustomerAudit && g.solicitations.every((s: any) => !s.isCustomerOrigin);
-        if (!onlyPromax) return false;
-      } else if (duplicatesSubFilter === "pendentes") {
-        const hasPending = g.solicitations.some((s: any) => s.status.toLowerCase().includes("pend"));
-        if (!hasPending) return false;
-      }
+    const list: any[] = [];
 
-      // Search text match
+    allDuplicateGroups.forEach(g => {
+      // 1. Filter solicitations in this group to check which match the active date and sector filters
+      const matchingSols = g.solicitations.filter((sol: any) => {
+        // Strict date filter check on each solicitation
+        if (!isDateInActiveFilter(sol.dataSolicitacao)) {
+          return false;
+        }
+
+        // Sector filter check
+        if (selectedSector !== "todos") {
+          const sSetor = sol.setorVenda || (sol.records?.[0]?.setorVenda) || "";
+          if (sSetor && sSetor !== selectedSector) {
+            return false;
+          }
+        }
+
+        return true;
+      });
+
+      // If no solicitations in this group fall within the filtered date/sector, exclude group completely
+      if (matchingSols.length === 0) return;
+
+      // For solitary customer audit groups (where isCustomerAudit is true and there is no cluster of duplicates):
+      // Only keep the matching solicitations.
+      // For real duplicate conflict groups (g.solicitations.length > 1):
+      // We MUST keep ALL conflicting solicitations (g.solicitations) in the group so that the duplicate
+      // requests are ALWAYS displayed side-by-side (um do lado da outra) for visual comparison!
+      const solsToShow = g.isCustomerAudit ? matchingSols : g.solicitations;
+      const groupRecords = g.isCustomerAudit
+        ? matchingSols.flatMap((s: any) => s.records.filter((r: any) => isDateInActiveFilter(r.dataSolicitacao)))
+        : g.records;
+
+      // 2. Search match against group and its solicitations
       if (searchTerm) {
         const norm = searchTerm.trim().toLowerCase();
         const isOnlyDigits = /^\d+$/.test(norm);
         let match = false;
+
         if (searchField === "nb") {
           match = matchNbCode(g.codigoCliente, norm);
         } else if (searchField === "cliente_nome") {
@@ -1516,9 +1537,11 @@ export default function TrackingView({ records, pendingRequests = [], onUpdateRe
             match = (g.nomeCliente || "").toLowerCase().includes(norm) || matchNbCode(g.codigoCliente, norm);
           }
         } else if (searchField === "item") {
-          match = g.records.some((r: any) => 
-            (r.produto || "").toLowerCase().includes(norm) || 
-            (r.descricaoProduto || "").toLowerCase().includes(norm)
+          match = solsToShow.some((sol: any) => 
+            sol.records.some((r: any) => 
+              (r.produto || "").toLowerCase().includes(norm) || 
+              (r.descricaoProduto || "").toLowerCase().includes(norm)
+            )
           );
         } else {
           const nameMatch = isOnlyDigits 
@@ -1527,62 +1550,98 @@ export default function TrackingView({ records, pendingRequests = [], onUpdateRe
 
           match = nameMatch ||
             matchNbCode(g.codigoCliente, norm) ||
-            g.records.some((r: any) => 
-              (r.produto || "").toLowerCase().includes(norm) || 
-              (r.descricaoProduto || "").toLowerCase().includes(norm) ||
-              (r.sistemaOrigem || "").toLowerCase().includes(norm)
+            solsToShow.some((sol: any) => 
+              (sol.solicitacao || "").includes(norm) || 
+              (sol.nf || "").toLowerCase().includes(norm) || 
+              (sol.mapa || "").includes(norm) || 
+              (sol.dataSolicitacao || "").includes(norm) ||
+              sol.records.some((r: any) => 
+                (r.produto || "").toLowerCase().includes(norm) || 
+                (r.descricaoProduto || "").toLowerCase().includes(norm) ||
+                (r.sistemaOrigem || "").toLowerCase().includes(norm)
+              )
             );
 
           if (norm.includes("costumer") || norm.includes("customer")) {
-            const hasCustomer = g.isCustomerAudit || g.solicitations.some((s: any) => s.isCustomerOrigin) || g.records.some((r: any) => isCustomerOrigin(r.sistemaOrigem));
-            if (hasCustomer) match = true;
+            const hasCust = g.isCustomerAudit || solsToShow.some((s: any) => s.isCustomerOrigin);
+            if (hasCust) match = true;
           }
           if (norm.includes("promax")) {
-            const hasPromax = g.solicitations.some((s: any) => !s.isCustomerOrigin) || g.records.some((r: any) => isPromaxOrigin(r.sistemaOrigem));
+            const hasPromax = solsToShow.some((s: any) => !s.isCustomerOrigin);
             if (hasPromax) match = true;
           }
         }
-        if (!match) return false;
+
+        if (!match) return;
       }
 
-      // Sector filter
-      if (selectedSector !== "todos") {
-        const hasSector = g.records.some(r => r.setorVenda === selectedSector);
-        if (!hasSector) return false;
+      const groupWithMatchingSols = {
+        ...g,
+        records: groupRecords && groupRecords.length > 0 ? groupRecords : solsToShow.flatMap((s: any) => s.records),
+        solicitations: solsToShow
+      };
+
+      // 3. Sub-filter inside duplicates view
+      if (duplicatesSubFilter === "customer") {
+        const hasCust = groupWithMatchingSols.isCustomerAudit || groupWithMatchingSols.solicitations.some((s: any) => s.isCustomerOrigin);
+        if (!hasCust) return;
+      } else if (duplicatesSubFilter === "promax") {
+        const onlyPromax = !groupWithMatchingSols.isCustomerAudit && groupWithMatchingSols.solicitations.every((s: any) => !s.isCustomerOrigin);
+        if (!onlyPromax) return;
+      } else if (duplicatesSubFilter === "pendentes") {
+        const hasPending = groupWithMatchingSols.solicitations.some((s: any) => s.status.toLowerCase().includes("pend"));
+        if (!hasPending) return;
       }
 
-      // Date range filter
-      if (startDate || endDate) {
-        const hasDateInRange = g.records.some(r => {
-          const isoDate = convertToISODate(r.dataSolicitacao);
-          if (!isoDate) return false;
-          if (startDate && isoDate < startDate) return false;
-          if (endDate && isoDate > endDate) return false;
-          return true;
-        });
-        if (!hasDateInRange) return false;
-      }
-
-      return true;
+      list.push(groupWithMatchingSols);
     });
-  }, [allDuplicateGroups, duplicatesSubFilter, searchTerm, searchField, selectedSector, startDate, endDate]);
 
-  // Statistics for Duplicates view tabs and quick actions
+    return list;
+  }, [allDuplicateGroups, duplicatesSubFilter, searchTerm, searchField, selectedSector, isDateInActiveFilter]);
+
+  // Statistics for Duplicates view tabs and quick actions, strictly reflecting active date/sector filters
   const duplicateStats = useMemo(() => {
+    let totalGroups = 0;
     let totalCustomerGroups = 0;
     let totalCustomerPendingSols = 0;
     let totalPromaxGroups = 0;
     let pendingReproveCount = 0;
 
     allDuplicateGroups.forEach(g => {
-      const isCust = g.isCustomerAudit || g.solicitations.some((s: any) => s.isCustomerOrigin);
+      const matchingSols = g.solicitations.filter((sol: any) => {
+        if (!isDateInActiveFilter(sol.dataSolicitacao)) return false;
+        if (selectedSector !== "todos") {
+          const sSetor = sol.setorVenda || (sol.records?.[0]?.setorVenda) || "";
+          if (sSetor && sSetor !== selectedSector) return false;
+        }
+        return true;
+      });
+
+      if (matchingSols.length === 0) return;
+
+      if (searchTerm) {
+        const norm = searchTerm.trim().toLowerCase();
+        const isOnlyDigits = /^\d+$/.test(norm);
+        let match = false;
+        if (searchField === "nb") {
+          match = matchNbCode(g.codigoCliente, norm);
+        } else if (searchField === "cliente_nome") {
+          match = (g.nomeCliente || "").toLowerCase().includes(norm);
+        } else {
+          match = (g.nomeCliente || "").toLowerCase().includes(norm) || matchNbCode(g.codigoCliente, norm);
+        }
+        if (!match) return;
+      }
+
+      totalGroups++;
+      const isCust = g.isCustomerAudit || matchingSols.some((s: any) => s.isCustomerOrigin);
       if (isCust) {
         totalCustomerGroups++;
       } else {
         totalPromaxGroups++;
       }
 
-      g.solicitations.forEach((s: any) => {
+      matchingSols.forEach((s: any) => {
         const isPend = s.status.toLowerCase().includes("pend");
         if (isPend) {
           pendingReproveCount++;
@@ -1594,17 +1653,18 @@ export default function TrackingView({ records, pendingRequests = [], onUpdateRe
     });
 
     return {
+      totalGroups,
       totalCustomerGroups,
       totalCustomerPendingSols,
       totalPromaxGroups,
       pendingReproveCount
     };
-  }, [allDuplicateGroups]);
+  }, [allDuplicateGroups, isDateInActiveFilter, selectedSector, searchTerm, searchField]);
 
-  // Sync back to old set for list highlights
+  // Sync back to old set for list highlights based on active filtered duplicate groups
   const duplicateSolicitationIds = useMemo(() => {
     const duplicateSolIds = new Set<string>();
-    allDuplicateGroups.forEach(g => {
+    filteredDuplicateGroups.forEach(g => {
       g.records.forEach(r => {
         if (r.solicitacao) {
           duplicateSolIds.add(r.solicitacao);
@@ -1612,7 +1672,7 @@ export default function TrackingView({ records, pendingRequests = [], onUpdateRe
       });
     });
     return duplicateSolIds;
-  }, [allDuplicateGroups]);
+  }, [filteredDuplicateGroups]);
 
   // Sliced datasets for pagination
   const paginatedIndividualRecords = useMemo(() => {
@@ -2228,18 +2288,19 @@ export default function TrackingView({ records, pendingRequests = [], onUpdateRe
 
           {/* Quick Stats / Active Conflicts */}
           <div className="flex items-center gap-3 text-xs font-semibold text-slate-400 font-mono">
-            {allDuplicateGroups.length > 0 && (
+            {filteredDuplicateGroups.length > 0 && (
               <span className="text-red-400 bg-red-950/40 border border-red-900/40 px-2.5 py-1.5 rounded-lg animate-pulse flex items-center space-x-1 font-sans">
                 <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                <span>{allDuplicateGroups.length} conflitos detectados</span>
+                <span>{filteredDuplicateGroups.length} conflitos detectados</span>
               </span>
             )}
             
             {/* Active filters clear reset button */}
-            {(selectedSector !== "todos" || selectedReason !== "todos" || selectedGv !== "todos" || startDate || endDate || selectedStatus !== "todos" || localSearchTerm || searchField !== "todos") && (
+            {(selectedSector !== "todos" || selectedReason !== "todos" || selectedGv !== "todos" || startDate || endDate || selectedStatus !== "todos" || localSearchTerm || searchTerm || searchField !== "todos") && (
               <button
                 onClick={() => {
                   setLocalSearchTerm("");
+                  setSearchTerm("");
                   setSearchField("todos");
                   setSelectedSector("todos");
                   setSelectedReason("todos");
@@ -2259,7 +2320,7 @@ export default function TrackingView({ records, pendingRequests = [], onUpdateRe
 
             <span className="text-slate-400">
               {viewMode === "duplicates" ? (
-                `Mostrando ${filteredDuplicateGroups.length} de ${allDuplicateGroups.length} conflitos`
+                `Mostrando ${filteredDuplicateGroups.length} conflitos no filtro ativo`
               ) : (
                 `Mostrando ${isGroupedView ? groupedSolicitations.length : filteredRecords.length} de ${isGroupedView ? groupedSolicitations.length : records.length} ${isGroupedView ? "solicitações" : "registros"}`
               )}
@@ -2673,7 +2734,7 @@ export default function TrackingView({ records, pendingRequests = [], onUpdateRe
                         : "bg-slate-950 text-slate-400 hover:text-white border border-slate-800"
                     }`}
                   >
-                    🌐 Todos ({allDuplicateGroups.length})
+                    🌐 Todos ({duplicateStats.totalGroups})
                   </button>
                   <button
                     type="button"
@@ -2770,23 +2831,35 @@ export default function TrackingView({ records, pendingRequests = [], onUpdateRe
                         </h3>
                       </div>
                       <div className="text-left md:text-right">
-                        <span className="px-2.5 py-1 bg-blue-950/80 border border-blue-900/40 text-blue-400 text-xs font-mono font-semibold rounded-lg">
+                        <span className={`px-2.5 py-1 border text-xs font-mono font-semibold rounded-lg ${
+                          hasCustomerInGroup
+                            ? "bg-purple-950/80 border-purple-900/50 text-purple-300"
+                            : "bg-blue-950/80 border-blue-900/40 text-blue-400"
+                        }`}>
                           {g.solicitations.length > 1
-                            ? `${g.solicitations.length} solicitações em conflito`
-                            : "Solicitação Customer (Coluna BK 03.18.05)"}
+                            ? `${g.solicitations.length} solicitações em conflito (Lado a Lado)`
+                            : g.isCustomerAudit || hasCustomerInGroup
+                            ? "Solicitação Customer (Coluna BK 03.18.05)"
+                            : "Duplicata Detectada"}
                         </span>
                       </div>
                     </div>
 
                     {/* Side-by-Side Cards Grid */}
-                    <div className={`grid grid-cols-1 ${g.solicitations.length > 1 ? "md:grid-cols-2" : "max-w-2xl"} gap-4`}>
+                    <div className={`grid grid-cols-1 ${
+                      g.solicitations.length === 2 
+                        ? "md:grid-cols-2" 
+                        : g.solicitations.length > 2 
+                        ? "md:grid-cols-2 xl:grid-cols-3" 
+                        : "max-w-2xl"
+                    } gap-4 items-stretch`}>
                       {g.solicitations.map((sol: any, solIdx: number) => {
                         const statusLower = sol.status.toLowerCase().trim();
                         const uniqueSolKey = `${sol.solicitacao}_${sol.records?.[0]?.id || solIdx}_${solIdx}`;
                         return (
-                          <div key={uniqueSolKey} className={`bg-slate-950 p-4 rounded-xl border flex flex-col justify-between space-y-4 transition-all duration-200 ${
+                          <div key={uniqueSolKey} className={`bg-slate-950 p-4 rounded-xl border flex flex-col justify-between space-y-4 transition-all duration-200 h-full ${
                             statusLower.includes("aprov") 
-                              ? "border-emerald-900 bg-emerald-950/5 shadow-md" 
+                              ? "border-emerald-900/90 bg-emerald-950/10 shadow-md ring-1 ring-emerald-500/20" 
                               : statusLower.includes("reprov")
                               ? "border-slate-900 opacity-60 bg-slate-950/20"
                               : sol.isCustomerOrigin
@@ -2801,6 +2874,15 @@ export default function TrackingView({ records, pendingRequests = [], onUpdateRe
                                     <span className="px-2 py-0.5 bg-slate-900 text-slate-300 text-[10px] font-bold rounded font-mono border border-slate-850">
                                       SOLICITAÇÃO #{sol.solicitacao}
                                     </span>
+                                    {statusLower.includes("aprov") ? (
+                                      <span className="px-2 py-0.5 bg-emerald-950 text-emerald-300 text-[9.5px] font-bold rounded font-mono border border-emerald-800/80 flex items-center gap-1 shadow-xs">
+                                        ✔️ ORIGINAL APROVADA
+                                      </span>
+                                    ) : statusLower.includes("pend") ? (
+                                      <span className="px-2 py-0.5 bg-amber-950 text-amber-300 text-[9.5px] font-bold rounded font-mono border border-amber-800/80 flex items-center gap-1 shadow-xs">
+                                        ⚠️ DUPLICATA EM ANÁLISE
+                                      </span>
+                                    ) : null}
                                     {sol.records[0] && (
                                       isRecordReposicao(sol.records[0]) ? (
                                         <span className="px-2 py-0.5 bg-indigo-950 text-indigo-300 text-[10px] font-bold rounded font-mono border border-indigo-800/60">

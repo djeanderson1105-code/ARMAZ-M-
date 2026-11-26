@@ -26,7 +26,9 @@ import {
   ChevronDown,
   ChevronUp,
   ExternalLink,
-  ShieldAlert
+  ShieldAlert,
+  Download,
+  UploadCloud
 } from "lucide-react";
 import { 
   getTelemetryStats, 
@@ -37,6 +39,11 @@ import {
   QUOTA_LIMITS, 
   TelemetryStats 
 } from "../utils/dbQuotaTelemetry";
+import {
+  getResilienceStatus,
+  forceSyncOutboxNow,
+  exportAllSstrDataJson
+} from "../utils/apiSync";
 import { ExchangeRecord, PendingRequest } from "../types";
 import { HISTORICAL_BASELINE_SUMMARY } from "../data/historicalRecordsJul2026";
 
@@ -69,18 +76,72 @@ export const DatabaseQuotaView: React.FC<DatabaseQuotaViewProps> = ({
   // Accordion state for instruction manual
   const [activeManualTab, setActiveManualTab] = useState<string>("divergencia");
 
-  // Listen to telemetry updates
+  // Resilience & Outbox state
+  const [resilience, setResilience] = useState(() => getResilienceStatus());
+  const [isSyncingOutbox, setIsSyncingOutbox] = useState(false);
+  const [syncActionMsg, setSyncActionMsg] = useState<string | null>(null);
+
+  // Listen to telemetry and resilience updates
   useEffect(() => {
     const handleUpdate = (e: any) => {
       if (e.detail) {
         setTelemetry(e.detail);
       }
     };
+    const handleResilienceUpdate = (e: any) => {
+      if (e.detail) {
+        setResilience(e.detail);
+      } else {
+        setResilience(getResilienceStatus());
+      }
+    };
     window.addEventListener("sstr_telemetry_updated", handleUpdate);
+    window.addEventListener("sstr_resilience_updated", handleResilienceUpdate);
+    const interval = setInterval(() => setResilience(getResilienceStatus()), 10000);
     return () => {
       window.removeEventListener("sstr_telemetry_updated", handleUpdate);
+      window.removeEventListener("sstr_resilience_updated", handleResilienceUpdate);
+      clearInterval(interval);
     };
   }, []);
+
+  const handleForceSyncOutbox = async () => {
+    setIsSyncingOutbox(true);
+    setSyncActionMsg(null);
+    try {
+      const res = await forceSyncOutboxNow();
+      setResilience(getResilienceStatus());
+      if (res.remaining === 0) {
+        setSyncActionMsg(
+          res.synced > 0
+            ? `${res.synced} pendência(s) sincronizada(s) com o Firestore!`
+            : "Todas as informações já estão sincronizadas."
+        );
+      } else {
+        setSyncActionMsg(
+          `${res.remaining} pendência(s) protegida(s) na fila Outbox & Servidor Espelho (aguardando liberação da cota Firestore).`
+        );
+      }
+    } finally {
+      setIsSyncingOutbox(false);
+      setTimeout(() => setSyncActionMsg(null), 6000);
+    }
+  };
+
+  const handleDownloadFullBackup = () => {
+    try {
+      const json = exportAllSstrDataJson();
+      const blob = new Blob([json], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `sstr_backup_completo_${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    } catch {}
+  };
 
   const handleToggleEcoMode = () => {
     const next = !ecoMode;
@@ -91,6 +152,7 @@ export const DatabaseQuotaView: React.FC<DatabaseQuotaViewProps> = ({
   const handleRefreshTelemetry = () => {
     recordReads(2);
     setTelemetry(getTelemetryStats());
+    setResilience(getResilienceStatus());
   };
 
   const handleSaveCalibration = (e: React.FormEvent) => {
@@ -240,6 +302,62 @@ export const DatabaseQuotaView: React.FC<DatabaseQuotaViewProps> = ({
             <strong className="text-purple-300 font-mono">Ambos bem abaixo das 50.000/dia</strong>
           </div>
         </div>
+      </div>
+
+      {/* ZERO-DATA-LOSS RESILIENCE & SERVER MIRROR CONTROL PANEL */}
+      <div className="bg-slate-900/95 p-5 rounded-2xl border border-indigo-500/40 shadow-xl space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="px-2.5 py-0.5 bg-indigo-500/20 text-indigo-300 border border-indigo-500/40 text-[10px] font-mono font-bold rounded-full uppercase">
+                Blindagem Zero Perda & Servidor Espelho
+              </span>
+              <span className={`px-2.5 py-0.5 text-[10px] font-mono font-bold rounded-full border ${
+                resilience.serverMirrorConnected
+                  ? "bg-emerald-500/20 text-emerald-300 border-emerald-500/40"
+                  : "bg-amber-500/20 text-amber-300 border-amber-500/40"
+              }`}>
+                {resilience.serverMirrorConnected ? "SSE Espelho Online (<100ms)" : "Espelho em Reconexão"}
+              </span>
+              {resilience.pendingCount > 0 && (
+                <span className="px-2.5 py-0.5 bg-amber-500/20 text-amber-300 border border-amber-500/40 text-[10px] font-mono font-bold rounded-full">
+                  {resilience.pendingCount} alteração(ões) na fila Outbox
+                </span>
+              )}
+            </div>
+            <h3 className="text-sm font-extrabold text-white">
+              Arquitetura Consolidada (1-Doc Bundles) + Contingência Total Contra Esgotamento de Cota
+            </h3>
+            <p className="text-xs text-slate-300 leading-relaxed">
+              Os cadastros (PDVs, Equipe, Produtos, Rotas, RNs e Gestores) agora trafegam em documentos consolidados (reduzindo de ~470 para &le;7 leituras por acesso). Se a cota diária do Firestore se esgotar, o <strong>Outbox Persistente (localStorage + IndexedDB)</strong> e o <strong>Servidor Espelho SSE</strong> mantêm todos os cadastros salvos e sincronizados em tempo real entre os usuários.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleForceSyncOutbox}
+              disabled={isSyncingOutbox}
+              className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl text-xs font-bold font-mono flex items-center gap-1.5 cursor-pointer transition-all"
+            >
+              <UploadCloud className="w-3.5 h-3.5" />
+              <span>{isSyncingOutbox ? "Sincronizando..." : `Sincronizar Pendências (${resilience.pendingCount})`}</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleDownloadFullBackup}
+              className="px-3.5 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded-xl text-xs font-bold font-mono flex items-center gap-1.5 cursor-pointer transition-all"
+            >
+              <Download className="w-3.5 h-3.5 text-emerald-400" />
+              <span>Exportar Backup (.JSON)</span>
+            </button>
+          </div>
+        </div>
+        {syncActionMsg && (
+          <div className="p-2.5 rounded-xl bg-indigo-950/60 border border-indigo-500/40 text-xs text-indigo-200 font-mono">
+            {syncActionMsg}
+          </div>
+        )}
       </div>
 
       {/* HISTÓRICO CONGELADO EM CÓDIGO (OTIMIZAÇÃO PROMAX 03.18.05) */}

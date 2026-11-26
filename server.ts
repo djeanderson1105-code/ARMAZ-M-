@@ -738,8 +738,277 @@ Diga ao usuário que você está respondendo com base nas informações carregad
     }
   });
 
+  // ============================================================================
+  // ZERO-DATA-LOSS SERVER MIRROR & REAL-TIME SSE FALLBACK ENGINE
+  // Ensures real-time multi-user sharing & zero lost registrations even if Firestore quota is exhausted.
+  // ============================================================================
+  const ALLOWED_MIRROR_COLLECTIONS = new Set(["pendingRequests", "vales"]);
+  const ALLOWED_MIRROR_BUNDLES = new Set([
+    "managers",
+    "crewList",
+    "repsSetor",
+    "motoristasRotas",
+    "customPdvs",
+    "batches",
+    "products"
+  ]);
+  const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+  const isSafeMirrorKey = (k: unknown): k is string =>
+    typeof k === "string" && k.length > 0 && k.length <= 200 && !FORBIDDEN_KEYS.has(k);
+
+  interface MirrorDocEntry {
+    op: "set" | "delete";
+    data?: any;
+    updatedAt: number;
+  }
+  interface ServerMirrorState {
+    version: number;
+    updatedAt: number;
+    bundles: Record<string, { data: any; updatedAt: number }>;
+    docs: Record<string, Record<string, MirrorDocEntry>>;
+    exchangeRecords: { records: any[]; updatedAt: number } | null;
+  }
+
+  const MIRROR_FILE_PATH = path.resolve(UPLOADS_DIR, "sstr_resilience_mirror.json");
+  const MIRROR_TMP_PATH = path.resolve(UPLOADS_DIR, "sstr_resilience_mirror.tmp.json");
+
+  let serverMirror: ServerMirrorState = {
+    version: 1,
+    updatedAt: 0,
+    bundles: Object.create(null),
+    docs: {
+      pendingRequests: Object.create(null),
+      vales: Object.create(null)
+    },
+    exchangeRecords: null
+  };
+
+  try {
+    if (fs.existsSync(MIRROR_FILE_PATH)) {
+      const rawMirror = fs.readFileSync(MIRROR_FILE_PATH, "utf-8");
+      const parsed = JSON.parse(rawMirror);
+      if (parsed && typeof parsed === "object") {
+        serverMirror.version = Number(parsed.version) || 1;
+        serverMirror.updatedAt = Number(parsed.updatedAt) || 0;
+        if (parsed.bundles && typeof parsed.bundles === "object") {
+          for (const [bKey, bVal] of Object.entries(parsed.bundles)) {
+            if (ALLOWED_MIRROR_BUNDLES.has(bKey) && bVal && typeof bVal === "object") {
+              serverMirror.bundles[bKey] = bVal as any;
+            }
+          }
+        }
+        if (parsed.docs && typeof parsed.docs === "object") {
+          for (const colName of ALLOWED_MIRROR_COLLECTIONS) {
+            const colMap = parsed.docs[colName];
+            if (colMap && typeof colMap === "object") {
+              for (const [docId, entry] of Object.entries(colMap)) {
+                if (isSafeMirrorKey(docId) && entry && typeof entry === "object") {
+                  serverMirror.docs[colName][docId] = entry as MirrorDocEntry;
+                }
+              }
+            }
+          }
+        }
+        if (parsed.exchangeRecords && Array.isArray(parsed.exchangeRecords.records)) {
+          serverMirror.exchangeRecords = parsed.exchangeRecords;
+        }
+      }
+      console.log(`[SERVER-MIRROR] Loaded persisted mirror (version ${serverMirror.version}).`);
+    }
+  } catch (err: any) {
+    console.warn("[SERVER-MIRROR] Failed loading mirror file (starting fresh):", err?.message || err);
+  }
+
+  let mirrorFlushTimer: NodeJS.Timeout | null = null;
+  const scheduleMirrorFlush = () => {
+    if (mirrorFlushTimer) return;
+    mirrorFlushTimer = setTimeout(() => {
+      mirrorFlushTimer = null;
+      try {
+        if (!MIRROR_FILE_PATH.startsWith(UPLOADS_DIR + path.sep)) return;
+        fs.writeFileSync(MIRROR_TMP_PATH, JSON.stringify(serverMirror), "utf-8");
+        fs.renameSync(MIRROR_TMP_PATH, MIRROR_FILE_PATH);
+      } catch (err: any) {
+        console.error("[SERVER-MIRROR] Disk flush error:", err?.message || err);
+      }
+    }, 300);
+  };
+
+  interface SseClient {
+    id: string;
+    res: express.Response;
+  }
+  const sseClients = new Set<SseClient>();
+
+  const broadcastSyncEvent = (payload: any, excludeClientId?: string) => {
+    const serialized = `event: sync_update\ndata: ${JSON.stringify(payload)}\n\n`;
+    for (const client of sseClients) {
+      if (excludeClientId && client.id === excludeClientId) continue;
+      try {
+        client.res.write(serialized);
+      } catch {
+        sseClients.delete(client);
+      }
+    }
+  };
+
+  app.get("/api/sync/snapshot", (_req, res) => {
+    res.json({
+      success: true,
+      version: serverMirror.version,
+      updatedAt: serverMirror.updatedAt,
+      bundles: serverMirror.bundles,
+      docs: serverMirror.docs,
+      exchangeRecords: serverMirror.exchangeRecords
+    });
+  });
+
+  app.get("/api/sync/stream", (req, res) => {
+    const clientId = typeof req.query.clientId === "string" && req.query.clientId.length <= 80
+      ? req.query.clientId
+      : `cli_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+    res.setHeader("Content-Type", "text/event-stream");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
+    res.flushHeaders?.();
+
+    res.write(`event: connected\ndata: ${JSON.stringify({ clientId, version: serverMirror.version })}\n\n`);
+
+    const clientEntry: SseClient = { id: clientId, res };
+    sseClients.add(clientEntry);
+
+    const heartbeat = setInterval(() => {
+      try {
+        res.write(`: heartbeat ${Date.now()}\n\n`);
+      } catch {
+        clearInterval(heartbeat);
+        sseClients.delete(clientEntry);
+      }
+    }, 25000);
+
+    req.on("close", () => {
+      clearInterval(heartbeat);
+      sseClients.delete(clientEntry);
+    });
+  });
+
+  app.post("/api/sync/push", (req, res) => {
+    try {
+      const body = req.body;
+      if (!body || typeof body !== "object") {
+        return res.status(400).json({ error: "Payload inválido." });
+      }
+
+      const clientId = typeof body.clientId === "string" ? body.clientId : undefined;
+      const incomingMutations: any[] = Array.isArray(body.mutations) ? body.mutations : [body];
+      const appliedMutations: any[] = [];
+
+      for (const mut of incomingMutations) {
+        if (!mut || typeof mut !== "object") continue;
+        const mutType = mut.type;
+        const target = mut.target;
+        const ts = typeof mut.updatedAt === "number" && Number.isFinite(mut.updatedAt) ? mut.updatedAt : Date.now();
+
+        if (mutType === "doc" && ALLOWED_MIRROR_COLLECTIONS.has(target) && isSafeMirrorKey(mut.id)) {
+          const op = mut.op === "delete" ? "delete" : "set";
+          const colMap = serverMirror.docs[target] || (serverMirror.docs[target] = Object.create(null));
+          const prev = colMap[mut.id];
+          if (!prev || ts >= prev.updatedAt) {
+            const entry: MirrorDocEntry = op === "delete"
+              ? { op: "delete", updatedAt: ts }
+              : { op: "set", data: mut.data, updatedAt: ts };
+            colMap[mut.id] = entry;
+            appliedMutations.push({ type: "doc", target, id: mut.id, ...entry });
+          }
+        } else if (mutType === "bundle" && ALLOWED_MIRROR_BUNDLES.has(target)) {
+          const prev = serverMirror.bundles[target];
+          if (!prev || ts >= prev.updatedAt) {
+            serverMirror.bundles[target] = { data: mut.data, updatedAt: ts };
+            appliedMutations.push({ type: "bundle", target, data: mut.data, updatedAt: ts });
+          }
+        } else if (mutType === "records" && Array.isArray(mut.records)) {
+          const prev = serverMirror.exchangeRecords;
+          if (!prev || ts >= prev.updatedAt) {
+            serverMirror.exchangeRecords = { records: mut.records, updatedAt: ts };
+            appliedMutations.push({ type: "records", records: mut.records, updatedAt: ts });
+          }
+        }
+      }
+
+      if (appliedMutations.length > 0) {
+        serverMirror.version += 1;
+        serverMirror.updatedAt = Date.now();
+        scheduleMirrorFlush();
+        broadcastSyncEvent({
+          version: serverMirror.version,
+          updatedAt: serverMirror.updatedAt,
+          mutations: appliedMutations
+        }, clientId);
+      }
+
+      return res.json({ success: true, version: serverMirror.version, applied: appliedMutations.length });
+    } catch (err: any) {
+      console.error("[SERVER-MIRROR] Push error:", err?.message || err);
+      return res.status(500).json({ error: "Erro ao espelhar alteração no servidor." });
+    }
+  });
+
+  app.post("/api/sync/seed", (req, res) => {
+    try {
+      const body = req.body;
+      if (!body || typeof body !== "object") {
+        return res.status(400).json({ error: "Payload inválido." });
+      }
+      let changed = false;
+      const now = Date.now();
+
+      if (body.bundles && typeof body.bundles === "object") {
+        for (const [bKey, bData] of Object.entries(body.bundles)) {
+          if (ALLOWED_MIRROR_BUNDLES.has(bKey) && !serverMirror.bundles[bKey] && bData !== undefined) {
+            serverMirror.bundles[bKey] = { data: bData, updatedAt: now };
+            changed = true;
+          }
+        }
+      }
+
+      if (body.docs && typeof body.docs === "object") {
+        for (const colName of ALLOWED_MIRROR_COLLECTIONS) {
+          const items = body.docs[colName];
+          if (Array.isArray(items)) {
+            const colMap = serverMirror.docs[colName];
+            for (const item of items) {
+              const id = item && isSafeMirrorKey(item.id) ? item.id : null;
+              if (id && !colMap[id]) {
+                colMap[id] = { op: "set", data: item, updatedAt: now };
+                changed = true;
+              }
+            }
+          }
+        }
+      }
+
+      if (Array.isArray(body.exchangeRecords) && !serverMirror.exchangeRecords) {
+        serverMirror.exchangeRecords = { records: body.exchangeRecords, updatedAt: now };
+        changed = true;
+      }
+
+      if (changed) {
+        serverMirror.version += 1;
+        serverMirror.updatedAt = now;
+        scheduleMirrorFlush();
+      }
+
+      return res.json({ success: true, version: serverMirror.version, seeded: changed });
+    } catch (err: any) {
+      console.error("[SERVER-MIRROR] Seed error:", err?.message || err);
+      return res.status(500).json({ error: "Erro ao inicializar espelho do servidor." });
+    }
+  });
+
   app.get("/api/health", (req, res) => {
-    res.json({ status: "ok", service: "SSTR Pau Brasil" });
+    res.json({ status: "ok", service: "SSTR Pau Brasil", mirrorVersion: serverMirror.version });
   });
 
   // Vite development integration or Production static files serving
